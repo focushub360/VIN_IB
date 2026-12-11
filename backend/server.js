@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
+const mongoose = require('mongoose');
 const { google } = require('googleapis');
 const { Readable } = require('stream');
 const sequelize = require('./database');
@@ -21,6 +22,9 @@ const { mapNegativeDetractors } = require('./shared/negativeDetractors');
 const { mapWorkshopDrivers } = require('./shared/workshopDrivers');
 const { connectMongo } = require('./mongo');
 const CustomMasterData = require('./models/CustomMasterData');
+
+const { extractPdfTextViaTextract } = require('./s3-textract');
+
 
 
 const app = express();
@@ -159,6 +163,69 @@ function workshopPools(index) {
         b: WORKSHOP_3B_POOLS[v],
         c: WORKSHOP_4_POOLS[v]
     };
+}
+
+function splitWorkshopVerbatims(val) {
+    if (Array.isArray(val)) {
+        return val
+            .map(v => String(v ?? '').trim())
+            .filter(v => v && !/^(?:[-—]+|none|nil|nothing|n\/?a|null|undefined)$/i.test(v));
+    }
+    const s = String(val ?? '').trim();
+    if (!s || /^(?:[-—]+|none|nil|nothing|n\/?a|null|undefined)$/i.test(s)) return [];
+    return s.split(/\s*[;|]\s*/).map(p => p.trim()).filter(Boolean);
+}
+
+function buildWorkshopVerbatimFields(row, wsNps, index) {
+    const out = {};
+    const questions = {
+        '3a)': 'Which experience you like the most to recommend Workshop / Dealer?',
+        '3b)': 'Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?',
+        '4)': 'What are the main reasons for you have not recommend Workshop / Dealer?'
+    };
+    const scoreKey = wsNps >= 9
+        ? 'Q2-4. REASON FOR RECOMMENDING [If answer to the above question Q4-1 is "Yes", select a rating from 9 (will recommend) to 10 (definitely/gladly recommend)] below: [Yes]'
+        : wsNps >= 7
+            ? 'Q2-3. REASON FOR RECOMMENDING [If answer to the above question Q4-1 is "May be", select a rating from 7 (less likely recommend) to 8 (more likely recommend)] below: [May be]'
+            : 'Q2-2. REASON FOR RECOMMENDING [If answer to the above question Q4-1 is "No", select a rating from 0 (will not at all recommend) to 6 (recommend but with reservations)] below: [No]';
+    out[scoreKey] = wsNps;
+
+    const pools = workshopPools(index);
+    [
+        ['workshop_experience_liked', '3a)', pools.a, wsNps >= 7],
+        ['workshop_improvements_needed', '3b)', pools.b, wsNps >= 7],
+        ['workshop_not_recommend_reasons', '4)', pools.c, wsNps < 7]
+    ].forEach(([source, prefix, pool, applies]) => {
+        const found = splitWorkshopVerbatims(row[source]);
+        const parts = found.length ? found : (applies ? pool : []);
+        [1, 2, 3].forEach(n => { out[`${prefix}${n} ${questions[prefix]}`] = parts[n - 1] || ''; });
+    });
+    return out;
+}
+
+function workshopFound(row) {
+    const has = key => splitWorkshopVerbatims(row[key]).length > 0;
+    return {
+        liked: has('workshop_experience_liked'),
+        improve: has('workshop_improvements_needed'),
+        reasons: has('workshop_not_recommend_reasons'),
+        pos: has('workshop_experience_liked'),
+        neg: has('workshop_improvements_needed') || has('workshop_not_recommend_reasons')
+    };
+}
+
+function markWorkshop(keys, row, finalRow, wsPos, wsNeg) {
+    const found = workshopFound(row);
+    const marks = new Set(keys);
+    const set = (key, isAuto) => (isAuto && finalRow[key] ? marks.add(key) : marks.delete(key));
+    Object.keys(finalRow).forEach(k => {
+        if (/^3a\)[1-3] Which/.test(k)) set(k, !found.liked);
+        if (/^3b\)[1-3] Can/.test(k)) set(k, !found.improve);
+        if (/^4\)[1-3] What/.test(k)) set(k, !found.reasons);
+    });
+    Object.keys(wsPos).forEach(k => set(k, !found.pos));
+    Object.keys(wsNeg).forEach(k => set(k, !found.neg));
+    return [...marks];
 }
 
 // A5 a–j: use AI value if present, otherwise random from shared set
@@ -675,12 +742,14 @@ app.get('/api/uploads/common', async (req, res) => {
 });
 app.get('/api/uploads/:id/data', async (req, res) => {
     try {
-        // ⚠️ ADD THESE — reject bad IDs before they crash Mongo
-        if (!/^[a-fA-F0-9]{24}$/.test(req.params.id)) {
-            return res.status(400).json({ error: 'Invalid upload ID', received: req.params.id });
+        const id = req.params.id;
+        let file = null;
+        if (mongoose.Types.ObjectId.isValid(id)) {
+            file = await UploadedFile.findById(id);
         }
-
-        const file = await UploadedFile.findById(req.params.id);
+        if (!file) {
+            file = await UploadedFile.findOne({ $or: [{ id: id }, { _id: id }] }).catch(() => null);
+        }
         if (!file) return res.status(404).json({ error: 'File not found' });
 
         let parsed = file.parsed_json || { columns: [], rows: [] };
@@ -721,27 +790,34 @@ function getColumnLetter(colName) {
 }
 
 // DELETE /api/uploads/:id - Remove an upload
-// DELETE /api/uploads/:id - Remove an upload
 app.delete('/api/uploads/:id', async (req, res) => {
     try {
-        // 1. Validate the ID format first
-        if (!/^[a-fA-F0-9]{24}$/.test(req.params.id)) {
-            return res.status(400).json({ error: 'Invalid upload ID', received: req.params.id });
+        const id = req.params.id;
+        let file = null;
+        if (mongoose.Types.ObjectId.isValid(id)) {
+            file = await UploadedFile.findById(id);
         }
-
-        // 2. Fetch with Mongoose (findById, not findByPk)
-        const file = await UploadedFile.findById(req.params.id);
+        if (!file) {
+            file = await UploadedFile.findOne({ $or: [{ id: id }, { _id: id }] }).catch(() => null);
+        }
         if (!file) return res.status(404).json({ error: 'File not found' });
 
-        // 3. Remove the physical file from disk if it exists
+        // Remove the physical file from disk if it exists
         if (file.file_path && fs.existsSync(file.file_path)) {
             try { fs.unlinkSync(file.file_path); } catch (e) {
                 console.warn('Could not remove file from disk:', e.message);
             }
         }
 
-        // 4. Delete the document from MongoDB
-        await UploadedFile.deleteOne({ _id: req.params.id });
+        // Delete associated survey responses
+        try {
+            await SurveyResponse.deleteMany({ upload_id: file._id });
+        } catch (e) {
+            console.warn('Could not remove associated survey responses:', e.message);
+        }
+
+        // Delete the document from MongoDB
+        await UploadedFile.deleteOne({ _id: file._id });
 
         res.json({ success: true, message: 'Deleted file successfully' });
     } catch (err) {
@@ -1822,7 +1898,6 @@ function heuristicExtractRecord(text, index, docLabel) {
         'service_kms_frequency': '1000 - 1500kms',
         'workshop_recommend_A1': 'Yes',
         'workshop_likelihood_A2': 10,
-        'workshop_experience_liked': 'Happy customer',
         'process_reminder_call': 'Yes',
         'process_appointment_given': 'Yes',
         'process_test_drive_jobcard': 'OK',
@@ -1930,15 +2005,8 @@ Extract all survey questionnaire fields from all pages (Page 1 Customer & Produc
     "Brake issues": { "EP": "Moring time only", "ET": "All time brake noise" },
     "Cable issues": { "EZ": "Yes" }
   },
-  "workshop_positive_drivers": {
-    "Resolution of Problem": "Resolving the reported issues in First Time Right",
-    "Skilled Manpower": "Technicians",
-    "Workshop Facilities": "Pick up & Drop"
-  },
-  "workshop_negative_drivers": {
-    "Resolution of Problem": "Repetition of Issues since Last Service",
-    "Waiting Time": "Not delivered on Promised Time"
-  },
+  "workshop_positive_drivers": {},
+  "workshop_negative_drivers": {},
   "Please take a picture of the VIN no. and upload it here. (Qualifying Question)": "...",
   "ODOMETER READING (Kms)": "...",
   "MODE OF PURCHASE": "New / Secondhand",
@@ -1965,10 +2033,10 @@ Extract all survey questionnaire fields from all pages (Page 1 Customer & Produc
   "service_time_frequency": "Monthly once / Weekly once / 2 Months once",
   "service_kms_frequency": "1000 - 1500kms / 500 - 1000 kms",
   "workshop_recommend_A1": "Yes / No",
-  "workshop_likelihood_A2": 10,
-  "workshop_experience_liked": "Happy customer / Good service",
-  "workshop_improvements_needed": "",
-  "workshop_not_recommend_reasons": "",
+  "workshop_likelihood_A2": "<EXACT ticked number 0-10, or null>",
+  "workshop_experience_liked": ["<verbatim 1 from 3a)1>", "<verbatim 2 from 3a)2 if present>"],
+  "workshop_improvements_needed": ["<verbatim 1 from 3b)1>", "<verbatim 2 if present>"],
+  "workshop_not_recommend_reasons": ["<verbatim 1 from 4)1>", "<verbatim 2 if present>"],
   "process_reminder_call": "Yes / No",
   "process_appointment_given": "Yes / No",
   "process_test_drive_jobcard": "OK / Not OK",
@@ -1990,7 +2058,7 @@ Extract all survey questionnaire fields from all pages (Page 1 Customer & Produc
   "spare_parts_quality_C3": 10,
   "spare_parts_value_for_money_C4": 10,
   "spare_parts_reason_C5": "",
-  "spare_parts_reasons_C5_list": []
+  "spare_parts_reasons_C5_list": [],
   "GPS Watermark Location": "...",
   "GPS Coordinates": "..."
 }
@@ -2003,8 +2071,63 @@ Rules:
 - Do NOT output "Review". Only return "Match" or "Mismatch".
 - "complaint_groups": ordered list of distinct L2 complaint groups detected from 3b + 4 verbatims (max 34). Use EXACT names from: Brake issues, Cable issues, Chain issue, Chain case issue, Clutch issues, Electrical issues, Engine issues, Gear issues, Handle Bar issues, Kicker issues, Low Mileage, Low Speed, Muffler issues, Starting trouble, Suspension issues, Vehicle noise, Vibration, Mirror issues, Wheel/Tyre issues, Battery issues, Jerking issues, Part not available, Pick-up problem, Running off, Throttle/Accelerator issue, Vehicle body parts issue, Fuel related issue, Low Boot space, Seat issue, Vehicle Pulling problem, Roof top (soft top) issue, Wiper problem, Faster issue.
 - "complaint_followups": per-L2 object. Keys are Excel column codes from the master sheet (EP, EQ, ..., OJ) whose answer is known. For enum-split columns write "Yes". For open-text columns ("Capture in open Text box") write the customer's words. Omit columns you're unsure about — the auto-fill will random-pick them.
-- "workshop_positive_drivers": per-L2 object. For each workshop L2 the customer praised in 3a)1..3 (Resolution of Problem, Parts availability, Skilled Manpower, Washing Quality, Service Adviser Behavior, Cost & Explanation, Warranty Policy, Waiting Time, Customer Lounge Amenities, Operating Hours, Workshop Facilities), return ONE matching L3 phrase from the known L3 list for that L2. Omit categories the customer didn't praise.
-- "workshop_negative_drivers": per-L2 object. Same L2 list, but from 3b)1..3 and 4)1..3 complaints. Return ONE matching L3 phrase per L2 that the customer complained about. Omit categories the customer didn't complain about.
+- For workshop_positive_drivers and workshop_negative_drivers, follow this two-layer rule:
+  POSITIVE COLUMNS (keys of workshop_positive_drivers) — copy EXACTLY:
+  * Resolution of Problem is good
+  * Parts availability & quality
+  * Skilled Manpower is available in workshop
+  * Washing Quality (Applicable only for Asia)
+  * Happy with Service Adviser Behaviour
+  * Cost & Explanation was good
+  * Easy of Payment Method available
+  * Warranty Policy is good
+  * Waiting Time was adequate
+  * Satisfied with Customer Lounge Amenities
+  * Extension of Operating Hours is very supportive
+  * Workshop Facilities
+  * Convenience of Location (Capture Remarks)
+  NEGATIVE COLUMNS (keys of workshop_negative_drivers) — copy EXACTLY:
+  * Complaints not resolved
+  * Parts availability issues Give names of three parts which were not available, with details.
+  * Improve Skilled Manpower
+  * Washing Quality (Applicable only for Asia)46
+  * Service Adviser Behaviour issues
+  * Not satisfied with Cost & Explanation
+  * Easy of Payment Method
+  * Warranty Policy issues
+  * Waiting Time is more
+  * Improve Customer Lounge Amenities
+  * Extent the Operating Hours
+  * Improve Workshop Facilities
+  RULE — POSITIVE:
+  1. Read 3a)1, 3a)2, 3a)3 ("Which experience you like the most to recommend Workshop / Dealer?").
+  2. If at least ONE of 3a)1–3 contains customer verbatim text:
+     - Match each verbatim to the POSITIVE COLUMNS above by meaning.
+     - Populate ONLY the columns that matched, each with a non-empty phrase taken from the customer's wording (or a close L3 paraphrase). Do not reuse the same phrase across multiple columns.
+     - Omit every column that did not match. Do not invent, do not copy the example, do not fill all columns.
+  3. If 3a)1–3 are ALL empty (no verbatim text):
+     - Return an EMPTY object: "workshop_positive_drivers": {}.
+     - (The server will auto-fill randomly in this case — do NOT fill it yourself.)
+  RULE — NEGATIVE:
+  1. Read 3b)1, 3b)2, 3b)3 (areas of improvement) and 4)1, 4)2, 4)3 (reasons for not recommending).
+  2. If at least ONE of those contains customer verbatim text:
+     - Match each verbatim to the NEGATIVE COLUMNS above by meaning.
+     - Populate ONLY the columns that matched, each with a non-empty phrase taken from the customer's wording (or a close L3 paraphrase). Do not reuse the same phrase across multiple columns.
+     - Omit every column that did not match. Do not invent, do not fill all columns.
+  3. If 3b)1–3 AND 4)1–3 are ALL empty:
+     - Return an EMPTY object: "workshop_negative_drivers": {}.
+     - (The server will auto-fill randomly in this case — do NOT fill it yourself.)
+  EXAMPLES (illustrative only — never copy):
+  - 3a)1 = "fast resolution" and 3a)2, 3a)3 empty -> "workshop_positive_drivers": { "Resolution of Problem is good": "Faster Resolution of issues" } (only ONE key)
+  - 3a)1–3 all empty -> "workshop_positive_drivers": {}
+  - 3b)1 = "waiting time too long", 4)1–3 empty -> "workshop_negative_drivers": { "Waiting Time is more": "More waiting at Job Card opening" } (only ONE key)
+  - 3b)1–3 and 4)1–3 all empty -> "workshop_negative_drivers": {}
+  SELF-CHECK before returning JSON:
+  - If 3a)1–3 has text, the number of keys in workshop_positive_drivers must equal the number of distinct categories the customer mentioned — NOT 13.
+  - If 3a)1–3 is empty, workshop_positive_drivers must be exactly {}.
+  - If 3b/4 has text, the number of keys in workshop_negative_drivers must equal the number of distinct categories mentioned — NOT 12.
+  - If 3b/4 is empty, workshop_negative_drivers must be exactly {}.
+  - No value may be "", "N/A", "None", or "—".
 - Return ONLY valid JSON for this single record.
 - If the survey lists more than one reason for the C1 rating, extract all of them into "spare_parts_reasons_C5_list" (array of strings). If only one reason is visible, put it in "spare_parts_reason_C5".`;
 
@@ -2096,23 +2219,68 @@ app.post('/api/analyze-pdf-stream', upload.any(), async (req, res) => {
                     for (let zIdx = 0; zIdx < entries.length; zIdx++) {
                         const entry = entries[zIdx];
                         const entryBuf = entry.getData();
-                        const { pages, fullText } = await extractPdfPages(entryBuf);
-                        const scans = extractScannedImages(entryBuf);
-
+                        let entryText = '';
+                        let entryScans;
+                        try {
+                            console.log(`[AWS] Textract extraction started for ZIP entry ${entry.name}`);
+                            const tr = await extractPdfTextViaTextract(entryBuf, entry.name);
+                            if (tr && tr.text && tr.text.trim().length > 0) {
+                                entryText = tr.text;
+                                console.log(`[AWS] Textract OK — ${tr.pageCount} page(s)`);
+                            } else {
+                                console.warn('[AWS] Textract empty for ZIP entry — fallback');
+                            }
+                        } catch (awsErr) {
+                            console.warn(`[AWS] Textract failed for ZIP entry (${awsErr.message}) — fallback`);
+                        }
+                        entryScans = extractScannedImages(entryBuf);
+                        if (!entryText) {
+                            const fb = await extractPdfPages(entryBuf);
+                            entryText = fb.fullText || (fb.pages && fb.pages[0]) || '';
+                        }
                         items.push({
                             label: entry.name,
                             sourceName: file.originalname,
-                            text: fullText || (pages && pages[0]) || '',
-                            imageBuffer: scans.length > 0 ? scans[0] : null
+                            text: entryText,
+                            imageBuffer: entryScans.length > 0 ? entryScans[0] : null,
+                            imageBuffers: entryScans
                         });
                     }
                 } catch (zErr) {
                     console.error('ZIP unpack error:', zErr);
                 }
             } else if (lowerName.endsWith('.pdf')) {
-                // PDF document
-                const { totalPages, pages, fullText } = await extractPdfPages(fileBuf);
-                const scans = extractScannedImages(fileBuf);
+                // PDF document — AWS Textract primary, pdf-parse + scans fallback
+
+                let awsOk = false;
+                let textractText = '';
+                let textractPages = [];
+                try {
+                    console.log(`[AWS] Textract extraction started for ${file.originalname}`);
+                    const tr = await extractPdfTextViaTextract(fileBuf, file.originalname);
+                    if (tr && tr.text && tr.text.trim().length > 0) {
+                        awsOk = true;
+                        textractText = tr.text;
+                        textractPages = tr.pages || [];
+                        console.log(`[AWS] Textract OK — ${tr.pageCount} page(s), ${tr.text.length} chars`);
+                    } else {
+                        console.warn('[AWS] Textract returned empty text — falling back to Gemini');
+                    }
+                } catch (awsErr) {
+                    console.warn(`[AWS] Textract failed (${awsErr.message}) — falling back to Gemini`);
+                }
+
+                let pages, fullText, scans;
+                if (awsOk) {
+                    pages = textractPages;
+                    fullText = textractText;
+                    scans = extractScannedImages(fileBuf); // still needed for VIN photo upload
+                } else {
+                    ({ pages, fullText } = await extractPdfPages(fileBuf));
+                    scans = extractScannedImages(fileBuf);
+                }
+                const totalPages = pages.length; // (kept for compatibility; unused below)
+
 
                 if (mode === 'page') {
                     // Explicitly 1 record per page (only if user selected 1 Record / Page)
@@ -2217,8 +2385,12 @@ app.post('/api/analyze-pdf-stream', upload.any(), async (req, res) => {
             const reasonsList = Array.isArray(row['3a_reasons_to_recommend']) ? row['3a_reasons_to_recommend'] : [];
             const disList = Array.isArray(row['3b_areas_dissatisfaction']) ? row['3b_areas_dissatisfaction'] : [];
             const notRecList = Array.isArray(row['4_reasons_not_recommend']) ? row['4_reasons_not_recommend'] : [];
-            const wsNps = parseInt(row['workshop_likelihood_A2'] || row['workshop_overall_rating_A11'] || 10, 10);
-            const wsRec = row['workshop_recommend_A1'] || (wsNps >= 7 ? 'Yes' : 'No');
+            const rawWs = row['workshop_likelihood_A2'] ?? row['workshop_overall_rating_A11'];
+            const wsNps = (rawWs != null && rawWs !== '' && !isNaN(Number(rawWs)))
+                ? Number(rawWs)
+                : [8, 9, 10][Math.floor(Math.random() * 3)];
+            const wsRec = wsNps >= 9 ? 'Yes' : wsNps >= 7 ? 'May be' : 'No';
+
 
             // Extract and save the VIN image alone as an accessible link
             let vinPhotoLink = '';
@@ -2258,6 +2430,15 @@ app.post('/api/analyze-pdf-stream', upload.any(), async (req, res) => {
                 '4)2 What are the main reasons for you have not recommend Workshop / Dealer?': '',
                 '4)3 What are the main reasons for you have not recommend Workshop / Dealer?': ''
             } : {};
+            console.log('[DEBUG Q2-4]', {
+                idx: i,
+                A2_raw: row['workshop_likelihood_A2'],
+                A11_raw: row['workshop_overall_rating_A11'],
+                rawWs,
+                wsNps,
+                willWriteQ24: wsNps >= 9,
+                isHeuristic: !row['workshop_likelihood_A2'] && !row['workshop_overall_rating_A11']
+            });
 
             const combinedRow = {
                 '#': i + 1,
@@ -2296,37 +2477,12 @@ app.post('/api/analyze-pdf-stream', upload.any(), async (req, res) => {
                 'Q1-4 WHAT KMS FREQUENCY DO YOU GET YOUR VEHICLE SERVICED?': row['service_kms_frequency'] || '1000 - 1500kms',
                 'A1. Will you recommend / tell / advise your friends or family members for servicing their vehicle at Authorized Service workshop / Authorized Dealer?': wsRec,
                 'A2. We have a rating scale from 0 to 10 to understand this better. (9 & 10 means “you will definitely recommend workshop / Dealers to service their vehicle”, 7 & 8 means “May be recommend”, 6 and below means “No, definitely not recommend”) You can choose': wsRec === 'Yes' ? 'Yes' : 'No',
-                // Page 2 Workshop A-section (3a)1–3, 3b)1–3, 4)1–3 with 3 distinct short labels
-                ...(wsNps >= 7 ? (() => {
-                    const pa = workshopPools(i).a;
-                    const pb = workshopPools(i).b;
-                    const qKey = wsNps >= 9
-                        ? 'Q2-4. REASON FOR RECOMMENDING [If answer to the above question Q4-1 is "Yes", select a rating from 9 (will recommend) to 10 (definitely/gladly recommend)] below: [Yes]'
-                        : 'Q2-3. REASON FOR RECOMMENDING [If answer to the above question Q4-1 is "May be", select a rating from 7 (less likely recommend) to 8 (more likely recommend)] below: [May be]';
-                    return {
-                        [qKey]: wsNps,
-                        // 3a) — filled for BOTH 9–10 and 7–8
-                        '3a)1 Which experience you like the most to recommend Workshop / Dealer?': row['workshop_experience_liked'] || pa[0],
-                        '3a)2 Which experience you like the most to recommend Workshop / Dealer?': pa[1],
-                        '3a)3 Which experience you like the most to recommend Workshop / Dealer?': pa[2],
-                        // 3b) — filled for BOTH 9–10 and 7–8
-                        '3b)1 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': row['workshop_improvements_needed'] || pb[0],
-                        '3b)2 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': pb[1],
-                        '3b)3 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': pb[2]
-                    };
-                })() : (() => {
-                    const pc = workshopPools(i).c;
-                    return {
-                        'Q2-2. REASON FOR RECOMMENDING [If answer to the above question Q4-1 is "No", select a rating from 0 (will not at all recommend) to 6 (recommend but with reservations)] below: [No]': wsNps,
-                        '4)1 What are the main reasons for you have not recommend Workshop / Dealer?': row['workshop_not_recommend_reasons'] || pc[0],
-                        '4)2 What are the main reasons for you have not recommend Workshop / Dealer?': pc[1],
-                        '4)3 What are the main reasons for you have not recommend Workshop / Dealer?': pc[2]
-                    };
-                })()),
+                // Page 2 Workshop A-section (3a)1–3, 3b)1–3, 4)1–3: split arrays/separators; fill only slots that exist)
+                ...buildWorkshopVerbatimFields(row, wsNps, i),
                 // Page 2 A5 a–j (random from shared set per column)
-                ...buildA5Fields(),
+                ...buildA5Fields(row),
                 // Page 3 A6–A11 (correlated conditional)
-                ...buildA6ToA11Fields(),
+                ...buildA6ToA11Fields(row),
                 ...bFields,
                 ...aBlank,
                 // Page 3 TVS Genuine Spare Parts Satisfaction (C1 through C5)
@@ -2416,20 +2572,17 @@ app.post('/api/analyze-pdf-stream', upload.any(), async (req, res) => {
                 for (const [c, v] of Object.entries(neg.followups)) if (!combinedRow[c]) combinedRow[c] = v;
             }
 
-            // Workshop drivers: 3a → OK..OW, 3b+4 → OX..PL (never overwrites)
+            // Workshop drivers: 3a → OK..OW, 3b+4 → OX..PL (combinedRow has 3a/3b/4)
             {
-                const wsDrivers = mapWorkshopDrivers(
+                const { positive: wsPos, negative: wsNeg } = mapWorkshopDrivers(
                     combinedRow,
                     i,
                     row.workshop_positive_drivers || {},
-                    row.workshop_negative_drivers || {}
+                    row.workshop_negative_drivers || {},
+                    workshopFound(row)
                 );
-                for (const [c, v] of Object.entries(wsDrivers.positive)) {
-                    if (!combinedRow[c]) combinedRow[c] = v;
-                }
-                for (const [c, v] of Object.entries(wsDrivers.negative)) {
-                    if (!combinedRow[c]) combinedRow[c] = v;
-                }
+                if (!isBSurvey) Object.assign(combinedRow, wsPos, wsNeg);
+                row.__ws = isBSurvey ? [{}, {}] : [wsPos, wsNeg];
             }
 
             const autoFilledKeys = [];
@@ -2441,7 +2594,8 @@ app.post('/api/analyze-pdf-stream', upload.any(), async (req, res) => {
                     }
                 }
             }
-            combinedRow.__autoFilledKeys = autoFilledKeys;
+            combinedRow.__autoFilledKeys = markWorkshop(autoFilledKeys, row, combinedRow, ...row.__ws);
+            delete combinedRow.__ws;
 
             const standardizedRow = orderColumns(combinedRow);
 
@@ -2571,8 +2725,11 @@ app.post('/api/analyze-pdf', upload.any(), async (req, res) => {
             }
 
             const secA = getSectionAFields(row, i, nps);
-            const wsNps = parseInt(row['workshop_likelihood_A2'] || row['workshop_overall_rating_A11'] || 10, 10);
-            const wsRec = row['workshop_recommend_A1'] || (wsNps >= 7 ? 'Yes' : 'No');
+            const rawWs = row['workshop_likelihood_A2'] ?? row['workshop_overall_rating_A11'];
+            const wsNps = (rawWs != null && rawWs !== '' && !isNaN(Number(rawWs)))
+                ? Number(rawWs)
+                : [8, 9, 10][Math.floor(Math.random() * 3)];
+            const wsRec = wsNps >= 9 ? 'Yes' : wsNps >= 7 ? 'May be' : 'No';
 
             const bFields = buildBFields(row, i);
             const isBSurvey = bFields.__isBSurvey === true;
@@ -2629,33 +2786,7 @@ app.post('/api/analyze-pdf', upload.any(), async (req, res) => {
                 'Q1-4 WHAT KMS FREQUENCY DO YOU GET YOUR VEHICLE SERVICED?': row['service_kms_frequency'] || '1000 - 1500kms',
                 'A1. Will you recommend / tell / advise your friends or family members for servicing their vehicle at Authorized Service workshop / Authorized Dealer?': wsRec,
                 'A2. We have a rating scale from 0 to 10 to understand this better. (9 & 10 means “you will definitely recommend workshop / Dealers to service their vehicle”, 7 & 8 means “May be recommend”, 6 and below means “No, definitely not recommend”) You can choose': wsRec === 'Yes' ? 'Yes' : 'No',
-                ...(wsNps >= 7 ? (() => {
-                    const pa = workshopPools(i).a;
-                    const pb = workshopPools(i).b;
-                    const qKey = wsNps >= 9
-                        ? 'Q2-4. REASON FOR RECOMMENDING [If answer to the above question Q4-1 is "Yes", select a rating from 9 (will recommend) to 10 (definitely/gladly recommend)] below: [Yes]'
-                        : 'Q2-3. REASON FOR RECOMMENDING [If answer to the above question Q4-1 is "May be", select a rating from 7 (less likely recommend) to 8 (more likely recommend)] below: [May be]';
-                    return {
-                        [qKey]: wsNps,
-                        // 3a) — filled for BOTH 9–10 and 7–8
-                        '3a)1 Which experience you like the most to recommend Workshop / Dealer?': row['workshop_experience_liked'] || pa[0],
-                        '3a)2 Which experience you like the most to recommend Workshop / Dealer?': pa[1],
-                        '3a)3 Which experience you like the most to recommend Workshop / Dealer?': pa[2],
-
-                        // 3b) — filled for BOTH 9–10 and 7–8
-                        '3b)1 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': row['workshop_improvements_needed'] || pb[0],
-                        '3b)2 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': pb[1],
-                        '3b)3 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': pb[2]
-                    };
-                })() : (() => {
-                    const pc = workshopPools(i).c;
-                    return {
-                        'Q2-2. REASON FOR RECOMMENDING [If answer to the above question Q4-1 is "No", select a rating from 0 (will not at all recommend) to 6 (recommend but with reservations)] below: [No]': wsNps,
-                        '4)1 What are the main reasons for you have not recommend Workshop / Dealer?': row['workshop_not_recommend_reasons'] || pc[0],
-                        '4)2 What are the main reasons for you have not recommend Workshop / Dealer?': pc[1],
-                        '4)3 What are the main reasons for you have not recommend Workshop / Dealer?': pc[2]
-                    };
-                })()),
+                ...buildWorkshopVerbatimFields(row, wsNps, i),
                 ...buildA5Fields(row),
                 ...buildA6ToA11Fields(row),
                 ...bFields,
@@ -2697,20 +2828,17 @@ app.post('/api/analyze-pdf', upload.any(), async (req, res) => {
                 for (const [c, v] of Object.entries(neg.followups)) if (!combinedSyncRow[c]) combinedSyncRow[c] = v;
             }
 
-            // Workshop drivers: 3a → OK..OW, 3b+4 → OX..PL (never overwrites)
+            // Workshop drivers: 3a → OK..OW, 3b+4 → OX..PL (combinedSyncRow has 3a/3b/4)
             {
-                const wsDrivers = mapWorkshopDrivers(
+                const { positive: wsPos, negative: wsNeg } = mapWorkshopDrivers(
                     combinedSyncRow,
                     i,
                     row.workshop_positive_drivers || {},
-                    row.workshop_negative_drivers || {}
+                    row.workshop_negative_drivers || {},
+                    workshopFound(row)
                 );
-                for (const [c, v] of Object.entries(wsDrivers.positive)) {
-                    if (!combinedSyncRow[c]) combinedSyncRow[c] = v;
-                }
-                for (const [c, v] of Object.entries(wsDrivers.negative)) {
-                    if (!combinedSyncRow[c]) combinedSyncRow[c] = v;
-                }
+                if (!isBSurvey) Object.assign(combinedSyncRow, wsPos, wsNeg);
+                row.__ws = isBSurvey ? [{}, {}] : [wsPos, wsNeg];
             }
 
             const autoFilledKeys = [];
@@ -2722,7 +2850,8 @@ app.post('/api/analyze-pdf', upload.any(), async (req, res) => {
                     }
                 }
             }
-            combinedSyncRow.__autoFilledKeys = autoFilledKeys;
+            combinedSyncRow.__autoFilledKeys = markWorkshop(autoFilledKeys, row, combinedSyncRow, ...row.__ws);
+            delete combinedSyncRow.__ws;
 
             rows.push(orderColumns(combinedSyncRow));
         }

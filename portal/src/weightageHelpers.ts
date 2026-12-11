@@ -44,10 +44,40 @@ export const POSITIVE_DRIVER_VALUES: Record<string, string[]> = {
     'Brand image': ['Trusted brand', 'Good brand reputation', 'Popular brand']
 };
 
-export const SERVICE_POSITIVE_GROUPS = Object.keys(WORKSHOP_POSITIVE_L2_TO_COL);
-export const SERVICE_NEGATIVE_GROUPS = Object.keys(WORKSHOP_NEGATIVE_L2_TO_COL);
+export const SERVICE_POSITIVE_GROUPS = [
+    'Resolution of Problem',
+    'Parts availability',
+    'Skilled Manpower',
+    'Washing Quality',
+    'Service Adviser Behavior',
+    'Cost & Explanation',
+    'Easy of Payment Method',
+    'Warranty Policy',
+    'Waiting Time',
+    'Customer Lounge Amenities',
+    'Operating Hours',
+    'Workshop Facilities',
+    'Convenience of Location'
+];
+
+export const SERVICE_NEGATIVE_GROUPS = [
+    'Complaints not resolved',
+    'Parts availability issues',
+    'Improve Skilled Manpower',
+    'Washing Quality (Asia)',
+    'Service Adviser Behaviour issues',
+    'Not satisfied with Cost & Explanation',
+    'Easy of Payment Method',
+    'Warranty Policy issues',
+    'Waiting Time is more',
+    'Improve Customer Lounge Amenities',
+    'Extent the Operating Hours',
+    'Improve Workshop Facilities',
+    'Convenience of Location'
+];
 
 export interface WeightagePayload {
+    brand: string;
     category: 'product' | 'service';
     mode: 'add' | 'decrease';
     l2Weights: Record<string, number>;

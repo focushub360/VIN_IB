@@ -66,7 +66,9 @@ const WORKSHOP_POSITIVE_L2_TO_L3 = {
     "Refreshment at Lounge",
     "What's App Updates",
     "Clear Communication"
-  ]
+  ],
+  "Payment Method": ["Easy of Payment Method available"],
+  "Location": ["Convenience of Location (Capture Remarks)"]
 };
 
 const WORKSHOP_POSITIVE_L2_TO_COL = {
@@ -80,7 +82,9 @@ const WORKSHOP_POSITIVE_L2_TO_COL = {
   "Waiting Time": "Waiting Time was adequate",
   "Customer Lounge Amenities": "Satisfied with Customer Lounge Amenities",
   "Operating Hours": "Extension of Operating Hours is very supportive",
-  "Workshop Facilities": "Workshop Facilities"
+  "Workshop Facilities": "Workshop Facilities",
+  "Payment Method": "Easy of Payment Method available",
+  "Location": "Convenience of Location (Capture Remarks)"
 };
 
 const WORKSHOP_NEGATIVE_L2_TO_L3 = {
@@ -154,7 +158,8 @@ const WORKSHOP_NEGATIVE_L2_TO_L3 = {
     "Refreshment at Lounge",
     "What's App Updates",
     "Clear Communication"
-  ]
+  ],
+  "Payment Method": ["Easy of Payment Method"]
 };
 
 const WORKSHOP_NEGATIVE_L2_TO_COL = {
@@ -168,8 +173,47 @@ const WORKSHOP_NEGATIVE_L2_TO_COL = {
   "Waiting Time": "Waiting Time is more",
   "Customer Lounge Amenities": "Improve Customer Lounge Amenities",
   "Operating Hours": "Extent the Operating Hours",
-  "Workshop Facilities": "Improve Workshop Facilities"
+  "Workshop Facilities": "Improve Workshop Facilities",
+  "Payment Method": "Easy of Payment Method"
 };
+
+const L2_STRONG_KEYWORDS = {
+  "Resolution of Problem": ["resolut", "fix", "problem", "issue", "first time", "repetition", "resolved"],
+  "Parts availability": ["part", "spare", "availability", "stock", "not available"],
+  "Skilled Manpower": ["technician", "skilled", "mechanic", "manpower", "expert", "advisor skill"],
+  "Washing Quality": ["wash", "polish", "clean"],
+  "Service Adviser Behavior": ["adviser", "advisor", "behav", "listen", "polite", "attentive", "rude", "justif", "response", "communication"],
+  "Cost & Explanation": ["price", "cost", "charge", "invoice", "explain", "bill", "overcharg", "billing"],
+  "Warranty Policy": ["warranty", "guarantee"],
+  "Waiting Time": ["wait", "delay", "fast", "quick", "speed", "time taken", "promised time", "job card", "delivery", "billing"],
+  "Customer Lounge Amenities": ["lounge", "seating", "tv", "wifi", "coffee", "amenit", "comfort", "refreshment"],
+  "Operating Hours": ["hour", "opening", "sunday", "pm", "am", "schedule", "extend"],
+  "Workshop Facilities": ["facility", "facilities", "pick", "drop", "express", "roadside", "live stream", "paper less", "ac "],
+  "Payment Method": ["payment", "cash", "card", "upi"],
+  "Location": ["location", "place", "near", "convenien", "reach"]
+};
+
+// Whole-word matching for short/ambiguous tokens so e.g. "faster" does not match "fast"
+// and "same"/"name" do not match "am", while stem keywords match prefixes.
+const WHOLE_WORD_KEYWORDS = new Set(["fast", "am", "pm", "tv", "part", "pick"]);
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function categoryMentioned(verbatimLower, l2) {
+  const kws = L2_STRONG_KEYWORDS[l2];
+  if (!kws) return false;
+  return kws.some(k => {
+    if (WHOLE_WORD_KEYWORDS.has(k)) {
+      return new RegExp(`\\b${escapeRegExp(k)}\\b`, 'i').test(verbatimLower);
+    }
+    if (k.includes(' ')) {
+      return verbatimLower.includes(k);
+    }
+    return new RegExp(`\\b${escapeRegExp(k)}`, 'i').test(verbatimLower);
+  });
+}
 
 function mulberry32(seed) {
   let s = seed >>> 0;
@@ -182,20 +226,46 @@ function mulberry32(seed) {
   };
 }
 
-function keywordMatch(phraseLower, l3) {
+// Used only in Step 3 (exact L3 keyword match, >= 2 hits)
+function keywordMatch(phraseLower, l3, l2) {
+  const l2Lower = String(l2 || '').toLowerCase();
+  if (l2Lower && phraseLower.includes(l2Lower)) return true;
+
   const kw = String(l3).toLowerCase()
-    .replace(/[(),&]/g, ' ')
+    .replace(/[(),&']/g, ' ')
     .split(/\s+/)
-    .filter(w => w.length > 3);
+    .filter(w => w.length > 3 &&
+      !['done', 'given', 'with', 'from', 'that', 'this', 'into', 'your', 'have', 'more', 'very', 'good', 'well'].includes(w));
+
   if (kw.length === 0) return false;
-  return kw.every(k => phraseLower.includes(k));
+  const hits = kw.filter(k => phraseLower.includes(k)).length;
+  return (kw.length === 1 && hits === 1) || hits >= 2;
+}
+
+function lookupVerifiedAiValue(aiObj, l2, col) {
+  if (!aiObj || typeof aiObj !== 'object' || Array.isArray(aiObj)) return '';
+  const candidates = [aiObj[l2], aiObj[col]];
+  for (const c of candidates) {
+    if (typeof c === 'string') {
+      const s = c.trim();
+      if (s && !/^(?:[-—]+|none|nil|n\/?a|null|undefined)$/i.test(s)) return s;
+    }
+  }
+  return '';
+}
+
+function isMeaningfulVerbatim(val) {
+  if (val == null) return false;
+  const s = String(val).trim();
+  if (!s) return false;
+  return !/^(?:[-—]+|none|nil|n\/?a|nothing|null|undefined)$/i.test(s);
 }
 
 /**
  * @param {object} row         fully-assembled row (must already contain 3a/3b/4 keys)
  * @param {number} index       row index for deterministic random
- * @param {object} aiPos       optional AI object: { [L2Name]: "L3 phrase" }
- * @param {object} aiNeg       optional AI object: { [L2Name]: "L3 phrase" }
+ * @param {object} aiPos       optional AI object: { [L2Name or ColName]: "phrase" }
+ * @param {object} aiNeg       optional AI object: { [L2Name or ColName]: "phrase" }
  * @returns {{ positive: Record<string,string>, negative: Record<string,string> }}
  *          where keys are REAL Excel column names from OK..OW / OX..PL
  */
@@ -208,7 +278,9 @@ function mapWorkshopDrivers(row, index, aiPos, aiNeg) {
     const out = [];
     for (const k of keys) {
       const v = row && row[k];
-      if (v) out.push(String(v).toLowerCase());
+      if (isMeaningfulVerbatim(v)) {
+        out.push(String(v).trim().toLowerCase());
+      }
     }
     return out;
   };
@@ -233,50 +305,51 @@ function mapWorkshopDrivers(row, index, aiPos, aiNeg) {
 
   const negText = [...v3b, ...v4];
 
-  // ── Positive: 3a → OK..OW ────────────────────────────────────────
-  for (const [l2, l3List] of Object.entries(WORKSHOP_POSITIVE_L2_TO_L3)) {
-    const col = WORKSHOP_POSITIVE_L2_TO_COL[l2];
-    if (!col) continue;
+  const mapSection = (verbatims, l2ToL3, l2ToCol, aiMap, target) => {
+    for (const [l2, l3List] of Object.entries(l2ToL3)) {
+      const col = l2ToCol[l2];
+      if (!col || !Array.isArray(l3List) || l3List.length === 0) continue;
 
-    // Priority 1: AI
-    if (aiPos && aiPos[l2]) { pos[col] = aiPos[l2]; continue; }
-
-    // Priority 2: keyword match
-    let hit = null;
-    for (const phrase of v3a) {
-      for (const l3 of l3List) {
-        if (keywordMatch(phrase, l3)) { hit = l3; break; }
+      // Step 4: Empty verbatims -> random fill
+      if (verbatims.length === 0) {
+        target[col] = l3List[Math.floor(rng() * l3List.length)];
+        continue;
       }
-      if (hit) break;
-    }
-    if (hit) { pos[col] = hit; continue; }
 
-    // Priority 3: random only if 3a has at least one value
-    if (v3a.length > 0) {
-      pos[col] = l3List[Math.floor(rng() * l3List.length)];
-    }
-  }
+      const mentioned = verbatims.some(phrase => categoryMentioned(phrase, l2));
 
-  // ── Negative: 3b + 4 → OX..PL ────────────────────────────────────
-  for (const [l2, l3List] of Object.entries(WORKSHOP_NEGATIVE_L2_TO_L3)) {
-    const col = WORKSHOP_NEGATIVE_L2_TO_COL[l2];
-    if (!col) continue;
+      // Step 1: Category keyword match in a verbatim -> first L3 phrase
+      if (mentioned) {
+        target[col] = l3List[0];
 
-    if (aiNeg && aiNeg[l2]) { neg[col] = aiNeg[l2]; continue; }
-
-    let hit = null;
-    for (const phrase of negText) {
-      for (const l3 of l3List) {
-        if (keywordMatch(phrase, l3)) { hit = l3; break; }
+        // Step 2: AI value, verified by categoryMentioned
+        const aiVal = lookupVerifiedAiValue(aiMap, l2, col);
+        if (aiVal) {
+          target[col] = aiVal;
+        }
+        continue;
       }
-      if (hit) break;
-    }
-    if (hit) { neg[col] = hit; continue; }
 
-    if (negText.length > 0) {
-      neg[col] = l3List[Math.floor(rng() * l3List.length)];
+      // Step 3: Exact L3 keyword match (2+ hits)
+      let hit = null;
+      for (const phrase of verbatims) {
+        for (const l3 of l3List) {
+          if (keywordMatch(phrase, l3, l2)) {
+            hit = l3;
+            break;
+          }
+        }
+        if (hit) break;
+      }
+      if (hit) {
+        target[col] = hit;
+      }
+      // Step 5: Verbatims present but nothing matched -> leave col blank
     }
-  }
+  };
+
+  mapSection(v3a, WORKSHOP_POSITIVE_L2_TO_L3, WORKSHOP_POSITIVE_L2_TO_COL, aiPos, pos);
+  mapSection(negText, WORKSHOP_NEGATIVE_L2_TO_L3, WORKSHOP_NEGATIVE_L2_TO_COL, aiNeg, neg);
 
   return { positive: pos, negative: neg };
 }
@@ -286,6 +359,9 @@ module.exports = {
   WORKSHOP_POSITIVE_L2_TO_COL,
   WORKSHOP_NEGATIVE_L2_TO_L3,
   WORKSHOP_NEGATIVE_L2_TO_COL,
+  L2_STRONG_KEYWORDS,
+  categoryMentioned,
+  keywordMatch,
   mapWorkshopDrivers,
   mulberry32
 };

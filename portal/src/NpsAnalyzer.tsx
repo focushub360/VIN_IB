@@ -279,9 +279,25 @@ function getSectionAFields(row: Record<string, any> = {}, index: number = 0, nps
         ]
     ];
 
-    const existing3a = Array.isArray(row['3a_reasons_to_recommend']) ? row['3a_reasons_to_recommend'] : [];
-    const existing3b = Array.isArray(row['3b_areas_dissatisfaction']) ? row['3b_areas_dissatisfaction'] : [];
-    const existing4 = Array.isArray(row['4_reasons_not_recommend']) ? row['4_reasons_not_recommend'] : [];
+    const workshopExperienceLiked = Array.isArray(row['workshop_experience_liked']) ? row['workshop_experience_liked'] : (row['workshop_experience_liked'] ? [row['workshop_experience_liked']] : []);
+    const workshopImprovementsNeeded = Array.isArray(row['workshop_improvements_needed']) ? row['workshop_improvements_needed'] : (row['workshop_improvements_needed'] ? [row['workshop_improvements_needed']] : []);
+    const workshopNotRecommendReasons = Array.isArray(row['workshop_not_recommend_reasons']) ? row['workshop_not_recommend_reasons'] : (row['workshop_not_recommend_reasons'] ? [row['workshop_not_recommend_reasons']] : []);
+
+    const existing3a = workshopExperienceLiked;
+    const existing3b = workshopImprovementsNeeded;
+    const existing4 = workshopNotRecommendReasons;
+
+    // Helper: check if a value matches any L3 pool entry (case-insensitive)
+    const isL3PoolValue = (val: string, pool: string[]): boolean => {
+        if (!val) return false;
+        const lower = val.trim().toLowerCase();
+        return pool.some(entry => entry.toLowerCase() === lower);
+    };
+
+    // Determine if verbatim text exists for each section
+    const has3aVerbatim = existing3a && existing3a.length > 0;
+    const has3bVerbatim = existing3b && existing3b.length > 0;
+    const has4Verbatim = existing4 && existing4.length > 0;
 
     const sectionA: Record<string, any> = {};
 
@@ -329,24 +345,63 @@ function getSectionAFields(row: Record<string, any> = {}, index: number = 0, nps
         sectionA[colQ2_2] = '';
         sectionA[colQ2_3] = score;
 
-        const pool = excellentPools[variant];
-        col3a.forEach((col, idx) => {
-            sectionA[col] = row[col] || existing3a[idx] || pool[idx];
-        });
+        // 3a: If verbatim text exists (workshop_experience_liked has items), fill with them;
+        // when empty → all three stay blank (no random auto-fill)
+        if (has3aVerbatim) {
+            col3a.forEach((col, idx) => {
+                if (idx < existing3a.length && existing3a[idx]) {
+                    sectionA[col] = existing3a[idx];
+                } else {
+                    sectionA[col] = ''; // unmatched stays blank
+                }
+            });
+        } else {
+            // No verbatim - stay blank as per requirement
+            col3a.forEach((col) => {
+                sectionA[col] = '';
+            });
+        }
 
-        // 3b.1–5 — ALSO filled for Promoters (matches backend behaviour)
-        const disPoolPromo = maybeDissatisfactionPools[variant];
-        col3b.forEach((col, idx) => {
-            sectionA[col] = row[col] || existing3b[idx] || disPoolPromo[idx];
-        });
-        sectionA['\r\n3b. 3. Can you please tell us if there are any areas of dissatisfaction or improvements needed?'] = sectionA[col3b[2]];
+        // 3b.1–3: If verbatim text exists (workshop_improvements_needed has items), fill with them;
+        // when empty → all three stay blank (no random auto-fill)
+        if (has3bVerbatim) {
+            const disPoolPromo = maybeDissatisfactionPools[variant];
+            col3b.forEach((col, idx) => {
+                if (idx < existing3b.length && existing3b[idx]) {
+                    sectionA[col] = existing3b[idx];
+                } else {
+                    sectionA[col] = ''; // unmatched stays blank
+                }
+            });
+        } else {
+            // No verbatim - stay blank as per requirement
+            col3b.forEach((col) => {
+                sectionA[col] = '';
+            });
+        }
+        sectionA['\r\n3b. 3. Can you please tell us if there are any areas of dissatisfaction or improvements needed?'] = has3bVerbatim ? (existing3b[2] || '') : (sectionA[col3b[2]] || '');
 
         sectionA[colUpload1] = '';
         sectionA[colUpload2] = '';
 
-        col4.forEach(col => {
-            sectionA[col] = '';
-        });
+        // 4: If verbatim text exists (workshop_not_recommend_reasons has items), match to L3 columns;
+        // when empty → all three stay blank (no random auto-fill)
+        if (has4Verbatim) {
+            col4.forEach(col => {
+                sectionA[col] = ''; // unmatched stays blank
+            });
+            // Fill only columns that match L3 pool values
+            existing4.forEach((val, idx) => {
+                if (idx < detractorPools[variant].length && isL3PoolValue(val, detractorPools[variant])) {
+                    sectionA[col4[idx]] = val;
+                }
+            });
+        } else {
+            // No verbatim - stay blank as per requirement
+            col4.forEach((col) => {
+                sectionA[col] = '';
+            });
+        }
     } else if (score >= 7) {
         // 7 & 8: "May be recommend" - Passive
         sectionA[colQ1] = row[colQ1] || 'May be';
@@ -390,26 +445,43 @@ function getSectionAFields(row: Record<string, any> = {}, index: number = 0, nps
             sectionA[col] = '';
         });
 
-        const detPool = detractorPools[variant];
-        col3b.forEach((col, idx) => {
-            sectionA[col] = row[col] || existing3b[idx] || detPool[idx];
-        });
+        // 3b.1–3: Fill from workshop_not_recommend_reasons if available; otherwise stay blank
+        if (has4Verbatim) {
+            col3b.forEach((col, idx) => {
+                if (idx < existing4.length && existing4[idx]) {
+                    sectionA[col] = existing4[idx];
+                } else {
+                    sectionA[col] = '';
+                }
+            });
+        } else {
+            // No verbatim - stay blank as per requirement
+            col3b.forEach((col) => {
+                sectionA[col] = '';
+            });
+        }
         sectionA['\r\n3b. 3. Can you please tell us if there are any areas of dissatisfaction or improvements needed?'] = sectionA[col3b[2]];
 
         sectionA[colUpload1] = `https://drive.google.com/open?id=1ComplaintImg${index + 1}_A`;
         sectionA[colUpload2] = `https://drive.google.com/open?id=1ComplaintImg${index + 1}_B`;
 
-        col4.forEach((col, idx) => {
-            sectionA[col] = row[col] || existing4[idx] || detPool[idx];
-        });
+        // 4: Fill from workshop_not_recommend_reasons if available; otherwise stay blank
+        if (has4Verbatim) {
+            col4.forEach((col, idx) => {
+                if (idx < existing4.length && existing4[idx]) {
+                    sectionA[col] = existing4[idx];
+                } else {
+                    sectionA[col] = '';
+                }
+            });
+        } else {
+            // No verbatim - stay blank as per requirement
+            col4.forEach((col) => {
+                sectionA[col] = '';
+            });
+        }
 
-        sectionA[colUpload1] = `https://drive.google.com/open?id=1ComplaintImg${index + 1}_A`;
-        sectionA[colUpload2] = `https://drive.google.com/open?id=1ComplaintImg${index + 1}_B`;
-
-        col4.forEach((col, idx) => {
-            sectionA[col] = row[col] || existing4[idx] || detPool[idx];
-        });
-    }
+        }
 
     return sectionA;
 }
@@ -1581,15 +1653,15 @@ const NpsAnalyzer: React.FC<NpsAnalyzerProps> = ({ onNavigateToDataSources }) =>
 
             const wsDrivers = mapWorkshopDrivers(
                 {
-                    '3a)1 Which experience you like the most to recommend Workshop / Dealer?': secA['3a)1 Which experience you like the most to recommend Workshop / Dealer?'] || (wsNps >= 7 ? wPools.a[0] : ''),
-                    '3a)2 Which experience you like the most to recommend Workshop / Dealer?': secA['3a)2 Which experience you like the most to recommend Workshop / Dealer?'] || (wsNps >= 7 ? wPools.a[1] : ''),
-                    '3a)3 Which experience you like the most to recommend Workshop / Dealer?': secA['3a)3 Which experience you like the most to recommend Workshop / Dealer?'] || (wsNps >= 7 ? wPools.a[2] : ''),
-                    '3b)1 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': secA['3b)1 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?'] || (wsNps >= 7 ? wPools.b[0] : ''),
-                    '3b)2 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': secA['3b)2 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?'] || (wsNps >= 7 ? wPools.b[1] : ''),
-                    '3b)3 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': secA['3b)3 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?'] || (wsNps >= 7 ? wPools.b[2] : ''),
-                    '4)1 What are the main reasons for you have not recommend Workshop / Dealer?': secA['4)1 What are the main reasons for you have not recommend Workshop / Dealer?'] || (wsNps < 7 ? wPools.c[0] : ''),
-                    '4)2 What are the main reasons for you have not recommend Workshop / Dealer?': secA['4)2 What are the main reasons for you have not recommend Workshop / Dealer?'] || (wsNps < 7 ? wPools.c[1] : ''),
-                    '4)3 What are the main reasons for you have not recommend Workshop / Dealer?': secA['4)3 What are the main reasons for you have not recommend Workshop / Dealer?'] || (wsNps < 7 ? wPools.c[2] : '')
+                    '3a)1 Which experience you like the most to recommend Workshop / Dealer?': wsNps >= 9 ? wPools.a[0] : '',
+                    '3a)2 Which experience you like the most to recommend Workshop / Dealer?': wsNps >= 9 ? wPools.a[1] : '',
+                    '3a)3 Which experience you like the most to recommend Workshop / Dealer?': wsNps >= 9 ? wPools.a[2] : '',
+                    '3b)1 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': (wsNps >= 7 && wsNps < 9) ? wPools.b[0] : '',
+                    '3b)2 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': (wsNps >= 7 && wsNps < 9) ? wPools.b[1] : '',
+                    '3b)3 Can you please tell us if there are any expectation or areas of improvement you wish to experience in your workshop visit for Service?': (wsNps >= 7 && wsNps < 9) ? wPools.b[2] : '',
+                    '4)1 What are the main reasons for you have not recommend Workshop / Dealer?': wsNps < 7 ? wPools.c[0] : '',
+                    '4)2 What are the main reasons for you have not recommend Workshop / Dealer?': wsNps < 7 ? wPools.c[1] : '',
+                    '4)3 What are the main reasons for you have not recommend Workshop / Dealer?': wsNps < 7 ? wPools.c[2] : ''
                 },
                 currentIdx - 1,
                 {},

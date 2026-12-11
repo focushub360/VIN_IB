@@ -1,8 +1,12 @@
-import React, { useState } from 'react';
-import { X, Sparkles, CheckSquare, Square, PlusCircle, MinusCircle } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import {
+    X, Sparkles, CheckSquare, Square, PlusCircle, MinusCircle,
+    Download, Upload, AlertCircle, CheckCircle2
+} from 'lucide-react';
+import * as XLSX from 'xlsx';
 import {
     WORKSHOP_POSITIVE_L2_TO_COL,
-    WORKSHOP_NEGATIVE_L2_TO_COL
+    resolveServiceNegCol
 } from './shared/workshopDrivers';
 import {
     L2_GROUPS,
@@ -24,21 +28,335 @@ interface Props {
     onApply: (payload: WeightagePayload) => void;
     totalRows: number;
     existingCounts: ExistingCounts;
+    availableBrands: string[];
+    initialBrand?: string;
+    onBrandChange?: (brand: string) => void;
 }
 
 export const WeightageModal: React.FC<Props> = ({
     onClose,
     onApply,
     totalRows = 0,
-    existingCounts
+    existingCounts,
+    availableBrands = [],
+    initialBrand = 'all',
+    onBrandChange
 }) => {
     const [mode, setMode] = useState<'add' | 'decrease'>('add');
     const [category, setCategory] = useState<'none' | 'service' | 'product'>('none');
+    const [selectedBrand, setSelectedBrand] = useState<string>(initialBrand || 'all');
     const [l2Counts, setL2Counts] = useState<Record<string, number>>({});
     const [positiveCounts, setPositiveCounts] = useState<Record<string, number>>({});
     const [servicePositiveCounts, setServicePositiveCounts] = useState<Record<string, number>>({});
     const [serviceNegativeCounts, setServiceNegativeCounts] = useState<Record<string, number>>({});
     const [autoFillRemaining, setAutoFillRemaining] = useState(false);
+
+    const perBrandMapRef = useRef<Record<string, { left: Record<string, number>; right: Record<string, number> }>>({});
+    const fileInputRef = useRef<HTMLInputElement>(null);
+
+    const [importSuccessMsg, setImportSuccessMsg] = useState<string | null>(null);
+    const [importWarningMsg, setImportWarningMsg] = useState<string | null>(null);
+    const [importError, setImportError] = useState<string | null>(null);
+
+    useEffect(() => {
+        if (initialBrand) {
+            setSelectedBrand(initialBrand);
+        }
+    }, [initialBrand]);
+
+    const handleBrandSelect = (newBrand: string) => {
+        setSelectedBrand(newBrand);
+        if (onBrandChange) onBrandChange(newBrand);
+
+        const map = perBrandMapRef.current;
+        if (map && Object.keys(map).length > 0) {
+            let leftToSet: Record<string, number> = {};
+            let rightToSet: Record<string, number> = {};
+            if (newBrand === 'all') {
+                Object.values(map).forEach(bObj => {
+                    Object.entries(bObj.left).forEach(([k, v]) => {
+                        leftToSet[k] = (leftToSet[k] || 0) + v;
+                    });
+                    Object.entries(bObj.right).forEach(([k, v]) => {
+                        rightToSet[k] = (rightToSet[k] || 0) + v;
+                    });
+                });
+            } else if (map[newBrand]) {
+                leftToSet = { ...map[newBrand].left };
+                rightToSet = { ...map[newBrand].right };
+            }
+            if (category === 'product') {
+                setPositiveCounts(leftToSet);
+                setL2Counts(rightToSet);
+            } else if (category === 'service') {
+                setServicePositiveCounts(leftToSet);
+                setServiceNegativeCounts(rightToSet);
+            }
+        }
+    };
+
+    // ── TEMPLATE DOWNLOADS ──────────────────────────────────────────────
+    const downloadProductTemplate = () => {
+        const brands = availableBrands.length > 0 ? availableBrands : ['Brand A', 'Brand B'];
+        const row1 = ['', '', ...brands, '', ...brands];
+        const row2 = [
+            'Brand & Model',
+            'Passive (Positive Driver)',
+            ...brands.map(() => 'Count'),
+            'Issues (L2 Complaint Group)',
+            ...brands.map(() => 'Count')
+        ];
+
+        const maxItems = Math.max(POSITIVE_DRIVERS.length, L2_GROUPS.length);
+        const dataRows: any[][] = [];
+        for (let i = 0; i < maxItems; i++) {
+            const leftItem = POSITIVE_DRIVERS[i] || '';
+            const rightItem = L2_GROUPS[i] || '';
+            const leftCounts = brands.map(() => (leftItem ? 0 : ''));
+            const rightCounts = brands.map(() => (rightItem ? 0 : ''));
+            dataRows.push(['', leftItem, ...leftCounts, rightItem, ...rightCounts]);
+        }
+
+        const aoa = [row1, row2, ...dataRows];
+        const ws = XLSX.utils.aoa_to_sheet(aoa);
+        ws['!freeze'] = { ySplit: 2 };
+        ws['!views'] = [{ state: 'frozen', ySplit: 2 }];
+        ws['!cols'] = [
+            { wch: 15 },
+            { wch: 28 },
+            ...brands.map(() => ({ wch: 10 })),
+            { wch: 28 },
+            ...brands.map(() => ({ wch: 10 }))
+        ];
+
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Product Weights');
+        XLSX.writeFile(wb, 'QC_Autofill_Product_Template.xlsx');
+    };
+
+    const downloadServiceTemplate = () => {
+        const brands = availableBrands.length > 0 ? availableBrands : ['Brand A', 'Brand B'];
+        const row1 = ['', '', ...brands, '', ...brands];
+        const row2 = [
+            'Brand & Model',
+            'Service Positive',
+            ...brands.map(() => 'Count'),
+            'Service Negative',
+            ...brands.map(() => 'Count')
+        ];
+
+        const maxItems = Math.max(SERVICE_POSITIVE_GROUPS.length, SERVICE_NEGATIVE_GROUPS.length);
+        const dataRows: any[][] = [];
+        for (let i = 0; i < maxItems; i++) {
+            const leftItem = SERVICE_POSITIVE_GROUPS[i] || '';
+            const rightItem = SERVICE_NEGATIVE_GROUPS[i] || '';
+            const leftCounts = brands.map(() => 0);
+            const rightCounts = brands.map(() => 0);
+            dataRows.push(['', leftItem, ...leftCounts, rightItem, ...rightCounts]);
+        }
+
+        const aoa = [row1, row2, ...dataRows];
+        const ws = XLSX.utils.aoa_to_sheet(aoa);
+        ws['!freeze'] = { ySplit: 2 };
+        ws['!views'] = [{ state: 'frozen', ySplit: 2 }];
+        ws['!cols'] = [
+            { wch: 15 },
+            { wch: 28 },
+            ...brands.map(() => ({ wch: 10 })),
+            { wch: 28 },
+            ...brands.map(() => ({ wch: 10 }))
+        ];
+
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Service Weights');
+        XLSX.writeFile(wb, 'QC_Autofill_Service_Template.xlsx');
+    };
+
+    // ── EXCEL IMPORT ────────────────────────────────────────────────────
+    const handleImportExcel = (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        e.target.value = '';
+
+        const reader = new FileReader();
+        reader.onload = (evt) => {
+            try {
+                const data = new Uint8Array(evt.target?.result as ArrayBuffer);
+                const wb = XLSX.read(data, { type: 'array' });
+                const sheetName = wb.SheetNames[0];
+                const ws = wb.Sheets[sheetName];
+                const sheetRows: any[][] = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '' });
+
+                if (!sheetRows || sheetRows.length < 2) {
+                    setImportError('Excel file is empty or does not contain required rows.');
+                    return;
+                }
+
+                // Detect template type from header row
+                let headerRowIdx = -1;
+                let detectedType: 'product' | 'service' | null = null;
+                for (let r = 0; r < Math.min(sheetRows.length, 10); r++) {
+                    const rowStr = sheetRows[r].map(c => String(c ?? '')).join(' | ');
+                    if (/service positive|service negative/i.test(rowStr)) {
+                        headerRowIdx = r;
+                        detectedType = 'service';
+                        break;
+                    } else if (/passive|issues/i.test(rowStr)) {
+                        headerRowIdx = r;
+                        detectedType = 'product';
+                        break;
+                    }
+                }
+
+                if (headerRowIdx === -1 || !detectedType) {
+                    setImportError('Invalid template format. Could not find Product or Service header row.');
+                    return;
+                }
+
+                const headerRow = sheetRows[headerRowIdx].map(c => String(c ?? '').trim());
+                // Locate split index: first column index in headerRow whose text matches /issues|service negative/i
+                const splitIdx = headerRow.findIndex(c => /issues|service negative/i.test(c));
+                if (splitIdx <= 2) {
+                    setImportError('Invalid template structure: split column not found or invalid.');
+                    return;
+                }
+
+                // Brand band row is immediately above header row
+                if (headerRowIdx === 0) {
+                    setImportError('Invalid template format: brand band row above header is missing.');
+                    return;
+                }
+                const brandRow = sheetRows[headerRowIdx - 1] || [];
+
+                // Left brand columns = indices 2 ... splitIdx - 1
+                const leftBrands: { brand: string; colIdx: number }[] = [];
+                for (let c = 2; c < splitIdx; c++) {
+                    const b = String(brandRow[c] ?? '').trim();
+                    if (b) {
+                        leftBrands.push({ brand: b, colIdx: c });
+                    }
+                }
+
+                if (leftBrands.length === 0) {
+                    setImportError('No brand columns found in the brand band.');
+                    return;
+                }
+
+                // Right brand columns = indices splitIdx + 1 ... splitIdx + leftBrands.length
+                const rightBrands: { brand: string; colIdx: number }[] = [];
+                for (let i = 0; i < leftBrands.length; i++) {
+                    const c = splitIdx + 1 + i;
+                    const b = String(brandRow[c] ?? '').trim() || leftBrands[i].brand;
+                    rightBrands.push({ brand: b, colIdx: c });
+                }
+
+                const distinctBrands = Array.from(new Set(leftBrands.map(x => x.brand)));
+                const perBrand: Record<string, { left: Record<string, number>; right: Record<string, number> }> = {};
+                distinctBrands.forEach(b => {
+                    perBrand[b] = { left: {}, right: {} };
+                });
+
+                const unknownItems: string[] = [];
+
+                for (let r = headerRowIdx + 1; r < sheetRows.length; r++) {
+                    const row = sheetRows[r];
+                    if (!row || row.length === 0) continue;
+
+                    const leftItemRaw = String(row[1] ?? '').trim();
+                    const rightItemRaw = String(row[splitIdx] ?? '').trim();
+
+                    if (leftItemRaw) {
+                        let matchedLeft: string | undefined;
+                        if (detectedType === 'product') {
+                            matchedLeft = POSITIVE_DRIVERS.find(d => d.toLowerCase() === leftItemRaw.toLowerCase());
+                        } else {
+                            matchedLeft = SERVICE_POSITIVE_GROUPS.find(g => g.toLowerCase() === leftItemRaw.toLowerCase());
+                        }
+
+                        if (matchedLeft) {
+                            for (const lb of leftBrands) {
+                                const val = Math.max(0, Math.floor(Number(row[lb.colIdx]) || 0));
+                                if (val > 0) {
+                                    perBrand[lb.brand].left[matchedLeft] = (perBrand[lb.brand].left[matchedLeft] || 0) + val;
+                                }
+                            }
+                        } else {
+                            unknownItems.push(leftItemRaw);
+                        }
+                    }
+
+                    if (rightItemRaw) {
+                        let matchedRight: string | undefined;
+                        if (detectedType === 'product') {
+                            matchedRight = L2_GROUPS.find(g => g.toLowerCase() === rightItemRaw.toLowerCase());
+                        } else {
+                            matchedRight = SERVICE_NEGATIVE_GROUPS.find(g => g.toLowerCase() === rightItemRaw.toLowerCase());
+                        }
+
+                        if (matchedRight) {
+                            for (const rb of rightBrands) {
+                                const val = Math.max(0, Math.floor(Number(row[rb.colIdx]) || 0));
+                                if (val > 0) {
+                                    perBrand[rb.brand].right[matchedRight] = (perBrand[rb.brand].right[matchedRight] || 0) + val;
+                                }
+                            }
+                        } else {
+                            unknownItems.push(rightItemRaw);
+                        }
+                    }
+                }
+
+                perBrandMapRef.current = perBrand;
+
+                const aggLeft: Record<string, number> = {};
+                const aggRight: Record<string, number> = {};
+                distinctBrands.forEach(b => {
+                    const pb = perBrand[b];
+                    Object.entries(pb.left).forEach(([k, v]) => {
+                        aggLeft[k] = (aggLeft[k] || 0) + v;
+                    });
+                    Object.entries(pb.right).forEach(([k, v]) => {
+                        aggRight[k] = (aggRight[k] || 0) + v;
+                    });
+                });
+
+                const initialShowLeft = (selectedBrand !== 'all' && perBrand[selectedBrand]) ? perBrand[selectedBrand].left : aggLeft;
+                const initialShowRight = (selectedBrand !== 'all' && perBrand[selectedBrand]) ? perBrand[selectedBrand].right : aggRight;
+
+                if (detectedType === 'product') {
+                    setCategory('product');
+                    setPositiveCounts(initialShowLeft);
+                    setL2Counts(initialShowRight);
+                } else {
+                    setCategory('service');
+                    setServicePositiveCounts(initialShowLeft);
+                    setServiceNegativeCounts(initialShowRight);
+                }
+
+                const posItemCount = Object.keys(aggLeft).length;
+                const negItemCount = Object.keys(aggRight).length;
+                const itemLabelLeft = detectedType === 'product' ? 'positive item(s)' : 'service positive group(s)';
+                const itemLabelRight = detectedType === 'product' ? 'L2 group(s)' : 'service negative group(s)';
+
+                setImportSuccessMsg(
+                    `Imported ${posItemCount} ${itemLabelLeft} and ${negItemCount} ${itemLabelRight} across ${distinctBrands.length} brand(s): ${distinctBrands.join(', ')}.`
+                );
+                if (unknownItems.length > 0) {
+                    const first5 = unknownItems.slice(0, 5).join(', ');
+                    setImportWarningMsg(
+                        `Skipped ${unknownItems.length} unknown item(s): ${first5}${unknownItems.length > 5 ? '...' : ''}.`
+                    );
+                } else {
+                    setImportWarningMsg(null);
+                }
+                setImportError(null);
+            } catch (err: any) {
+                console.error('Import excel error:', err);
+                setImportError('Failed to parse Excel file: ' + (err.message || 'Unknown error'));
+            }
+        };
+        reader.readAsArrayBuffer(file);
+    };
 
     const toggleL2 = (name: string) => {
         setL2Counts(prev => {
@@ -97,6 +415,7 @@ export const WeightageModal: React.FC<Props> = ({
 
     const handleApply = () => {
         onApply({
+            brand: selectedBrand,
             category: category === 'none' ? 'product' : category,
             mode,
             l2Weights: l2Counts,
@@ -163,13 +482,13 @@ export const WeightageModal: React.FC<Props> = ({
             display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px'
         }}>
             <div style={{
-                background: '#fff', borderRadius: '16px', width: '100%', maxWidth: '1000px',
-                maxHeight: '92vh', display: 'flex', flexDirection: 'column',
+                background: '#fff', borderRadius: '16px', width: '100%', maxWidth: '1050px',
+                maxHeight: '94vh', display: 'flex', flexDirection: 'column',
                 boxShadow: '0 20px 60px rgba(0,0,0,0.25)', overflow: 'hidden'
             }}>
                 {/* Header */}
                 <div style={{
-                    padding: '18px 24px', borderBottom: '1px solid #e2e8f0',
+                    padding: '16px 24px', borderBottom: '1px solid #e2e8f0',
                     display: 'flex', justifyContent: 'space-between', alignItems: 'center',
                     background: '#ffffff'
                 }}>
@@ -206,76 +525,242 @@ export const WeightageModal: React.FC<Props> = ({
                     flexWrap: 'wrap',
                     gap: '12px'
                 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <span style={{ fontSize: '12.5px', fontWeight: 700, color: '#334155' }}>
-                            Global Mode:
-                        </span>
-                        <div style={{
-                            display: 'inline-flex',
-                            background: '#e2e8f0',
-                            borderRadius: '8px',
-                            padding: '3px',
-                            gap: '2px'
-                        }}>
-                            <button
-                                type="button"
-                                onClick={() => setMode('add')}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <span style={{ fontSize: '12px', fontWeight: 700, color: '#334155' }}>
+                                Global Mode:
+                            </span>
+                            <div style={{
+                                display: 'inline-flex',
+                                background: '#e2e8f0',
+                                borderRadius: '8px',
+                                padding: '3px',
+                                gap: '2px'
+                            }}>
+                                <button
+                                    type="button"
+                                    onClick={() => setMode('add')}
+                                    style={{
+                                        padding: '5px 14px',
+                                        fontSize: '12px',
+                                        fontWeight: 700,
+                                        borderRadius: '6px',
+                                        border: 'none',
+                                        cursor: 'pointer',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '6px',
+                                        background: mode === 'add' ? '#16a34a' : 'transparent',
+                                        color: mode === 'add' ? '#ffffff' : '#475569',
+                                        boxShadow: mode === 'add' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
+                                        transition: 'all 0.15s ease'
+                                    }}
+                                >
+                                    <PlusCircle size={13} />
+                                    Add
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setMode('decrease')}
+                                    style={{
+                                        padding: '5px 14px',
+                                        fontSize: '12px',
+                                        fontWeight: 700,
+                                        borderRadius: '6px',
+                                        border: 'none',
+                                        cursor: 'pointer',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '6px',
+                                        background: mode === 'decrease' ? '#dc2626' : 'transparent',
+                                        color: mode === 'decrease' ? '#ffffff' : '#475569',
+                                        boxShadow: mode === 'decrease' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
+                                        transition: 'all 0.15s ease'
+                                    }}
+                                >
+                                    <MinusCircle size={13} />
+                                    Decrease
+                                </button>
+                            </div>
+                        </div>
+
+                        {/* Feature 1: Dynamic Brand Dropdown */}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <span style={{ fontSize: '12px', fontWeight: 700, color: '#334155' }}>
+                                Brand:
+                            </span>
+                            <select
+                                value={selectedBrand}
+                                onChange={e => handleBrandSelect(e.target.value)}
                                 style={{
-                                    padding: '5px 16px',
-                                    fontSize: '12px',
-                                    fontWeight: 700,
+                                    padding: '5px 10px',
                                     borderRadius: '6px',
-                                    border: 'none',
+                                    border: '1px solid #cbd5e1',
+                                    fontSize: '12px',
+                                    fontWeight: 600,
+                                    color: '#0f172a',
+                                    background: '#ffffff',
                                     cursor: 'pointer',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    background: mode === 'add' ? '#16a34a' : 'transparent',
-                                    color: mode === 'add' ? '#ffffff' : '#475569',
-                                    boxShadow: mode === 'add' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
-                                    transition: 'all 0.15s ease'
+                                    minWidth: '150px'
                                 }}
                             >
-                                <PlusCircle size={13} />
-                                Add
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => setMode('decrease')}
-                                style={{
-                                    padding: '5px 16px',
-                                    fontSize: '12px',
-                                    fontWeight: 700,
-                                    borderRadius: '6px',
-                                    border: 'none',
-                                    cursor: 'pointer',
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    background: mode === 'decrease' ? '#dc2626' : 'transparent',
-                                    color: mode === 'decrease' ? '#ffffff' : '#475569',
-                                    boxShadow: mode === 'decrease' ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
-                                    transition: 'all 0.15s ease'
-                                }}
-                            >
-                                <MinusCircle size={13} />
-                                Decrease
-                            </button>
+                                <option value="all">All brands</option>
+                                {availableBrands.map(b => (
+                                    <option key={b} value={b}>{b}</option>
+                                ))}
+                            </select>
                         </div>
                     </div>
 
-                    <div style={{ fontSize: '11.5px', color: '#64748b' }}>
-                        {mode === 'add' ? (
-                            <span>
-                                <strong>Add mode:</strong> delta = entered, target = existing + entered. Random empty slot (DF..EM), max 4 per row, no dupes.
-                            </span>
-                        ) : (
-                            <span>
-                                <strong>Decrease mode:</strong> toRemove = min(entered, existing), target = existing – toRemove. Clears rightmost slot first + follow-ups.
-                            </span>
-                        )}
+                    {/* Feature 2 & 3: Template Downloads and Excel Import */}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <button
+                            type="button"
+                            onClick={downloadProductTemplate}
+                            title="Download full Product auto-fill Excel template"
+                            style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                padding: '5px 10px',
+                                fontSize: '11.5px',
+                                fontWeight: 600,
+                                color: '#1e40af',
+                                background: '#eff6ff',
+                                border: '1px solid #bfdbfe',
+                                borderRadius: '6px',
+                                cursor: 'pointer'
+                            }}
+                        >
+                            <Download size={13} /> Product Template
+                        </button>
+                        <button
+                            type="button"
+                            onClick={downloadServiceTemplate}
+                            title="Download full Service auto-fill Excel template"
+                            style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                padding: '5px 10px',
+                                fontSize: '11.5px',
+                                fontWeight: 600,
+                                color: '#065f46',
+                                background: '#ecfdf5',
+                                border: '1px solid #a7f3d0',
+                                borderRadius: '6px',
+                                cursor: 'pointer'
+                            }}
+                        >
+                            <Download size={13} /> Service Template
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            title="Import weight counts from Excel file"
+                            style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '5px',
+                                padding: '5px 11px',
+                                fontSize: '11.5px',
+                                fontWeight: 700,
+                                color: '#ffffff',
+                                background: '#7c3aed',
+                                border: 'none',
+                                borderRadius: '6px',
+                                cursor: 'pointer',
+                                boxShadow: '0 1px 2px rgba(124, 58, 237, 0.2)'
+                            }}
+                        >
+                            <Upload size={13} /> Import Weights from Excel
+                        </button>
+                        <input
+                            type="file"
+                            ref={fileInputRef}
+                            accept=".xlsx,.xls,.csv"
+                            onChange={handleImportExcel}
+                            style={{ display: 'none' }}
+                        />
                     </div>
                 </div>
+
+                {/* Import Status Banners */}
+                {importSuccessMsg && (
+                    <div style={{
+                        background: '#f0fdf4',
+                        borderBottom: '1px solid #bbf7d0',
+                        color: '#166534',
+                        padding: '8px 24px',
+                        fontSize: '12px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px'
+                    }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <CheckCircle2 size={15} color="#16a34a" />
+                            <span>{importSuccessMsg}</span>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setImportSuccessMsg(null)}
+                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#166534', padding: '2px' }}
+                        >
+                            ×
+                        </button>
+                    </div>
+                )}
+                {importWarningMsg && (
+                    <div style={{
+                        background: '#fff7ed',
+                        borderBottom: '1px solid #fed7aa',
+                        color: '#9a3412',
+                        padding: '8px 24px',
+                        fontSize: '12px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px'
+                    }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <AlertCircle size={15} color="#ea580c" />
+                            <span>{importWarningMsg}</span>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setImportWarningMsg(null)}
+                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#9a3412', padding: '2px' }}
+                        >
+                            ×
+                        </button>
+                    </div>
+                )}
+                {importError && (
+                    <div style={{
+                        background: '#fef2f2',
+                        borderBottom: '1px solid #fecaca',
+                        color: '#991b1b',
+                        padding: '8px 24px',
+                        fontSize: '12px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px'
+                    }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                            <AlertCircle size={15} color="#dc2626" />
+                            <span>{importError}</span>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setImportError(null)}
+                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#991b1b', padding: '2px' }}
+                        >
+                            ×
+                        </button>
+                    </div>
+                )}
 
                 {/* Body */}
                 <div style={{ flex: 1, overflowY: 'auto', padding: '20px 24px' }}>
@@ -286,7 +771,7 @@ export const WeightageModal: React.FC<Props> = ({
                             </p>
                             <p style={{ color: '#64748b', fontSize: '12px', marginTop: '-4px', maxWidth: '640px', margin: '0 auto 24px auto', lineHeight: 1.5 }}>
                                 {mode === 'add'
-                                    ? 'Enter counts to ADD into available empty cells. L2 Complaint groups are placed into random empty slots (DF..EM) with follow-ups filled.'
+                                    ? 'Enter counts to ADD into available empty cells. L2 Complaint groups are placed into empty slots (DF..EM) with follow-ups filled.'
                                     : 'Enter count to DELETE. Clears cells rightmost-first (capped at existing count) and corresponding follow-ups are cleared.'}
                             </p>
                             <div style={{ display: 'flex', gap: '16px', justifyContent: 'center', marginTop: '16px' }}>
@@ -311,91 +796,6 @@ export const WeightageModal: React.FC<Props> = ({
                     {/* Product Category Configuration */}
                     {category === 'product' && (
                         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
-                            {/* L2 Complaint Groups */}
-                            <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '12px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column' }}>
-                                <div style={{ marginBottom: '8px' }}>
-                                    <h4 style={{ margin: '0 0 2px 0', fontSize: '14px', color: '#1e293b', fontWeight: 700 }}>
-                                        Complaint Groups (L2: DF..EM)
-                                    </h4>
-                                    <p style={{ margin: 0, fontSize: '11px', color: '#64748b' }}>
-                                        {mode === 'add'
-                                            ? 'Enter count to ADD (placed in random empty slot DF..EM, max 4/row, no dupes).'
-                                            : 'Enter count to DELETE (clears rightmost slot EM..DF first + follow-ups).'}
-                                    </p>
-                                </div>
-
-                                <div style={{ maxHeight: '380px', overflowY: 'auto', flex: 1, paddingRight: '4px' }}>
-                                    {L2_GROUPS.map(name => {
-                                        const isChecked = l2Counts[name] !== undefined;
-                                        const existing = existingCounts.l2?.[name] || 0;
-                                        const entered = isChecked ? Math.max(0, Math.floor(Number(l2Counts[name]) || 0)) : 0;
-                                        const previewTarget = mode === 'add'
-                                            ? existing + entered
-                                            : existing - Math.min(entered, existing);
-
-                                        return (
-                                            <div
-                                                key={name}
-                                                style={{
-                                                    display: 'flex',
-                                                    alignItems: 'center',
-                                                    gap: '8px',
-                                                    marginBottom: '6px',
-                                                    padding: '4px 6px',
-                                                    borderRadius: '6px',
-                                                    background: isChecked ? '#ffffff' : 'transparent',
-                                                    border: isChecked ? '1px solid #cbd5e1' : '1px solid transparent'
-                                                }}
-                                            >
-                                                <button
-                                                    type="button"
-                                                    onClick={() => toggleL2(name)}
-                                                    style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: 0 }}
-                                                >
-                                                    {isChecked
-                                                        ? <CheckSquare size={16} color="#2563eb" />
-                                                        : <Square size={16} color="#94a3b8" />}
-                                                </button>
-                                                <div style={{ flex: 1, minWidth: 0 }}>
-                                                    <span style={{ fontSize: '12.5px', color: '#0f172a', fontWeight: isChecked ? 600 : 400 }}>
-                                                        {name}
-                                                    </span>
-                                                    <span style={{ fontSize: '11px', color: '#64748b', marginLeft: '6px' }}>
-                                                        (existing: {existing})
-                                                    </span>
-                                                    {isChecked && (
-                                                        <span style={{
-                                                            fontSize: '11px',
-                                                            marginLeft: '6px',
-                                                            fontWeight: 700,
-                                                            color: mode === 'add' ? '#16a34a' : '#dc2626'
-                                                        }}>
-                                                            → {previewTarget}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                                {isChecked && (
-                                                    <input
-                                                        type="number"
-                                                        min="0"
-                                                        step="1"
-                                                        value={l2Counts[name] === 0 ? '' : l2Counts[name]}
-                                                        onChange={e => setL2Counts(p => ({
-                                                            ...p,
-                                                            [name]: Math.max(0, Math.floor(Number(e.target.value) || 0))
-                                                        }))}
-                                                        style={countInputStyle}
-                                                        placeholder={mode === 'add' ? 'add' : 'delete'}
-                                                    />
-                                                )}
-                                            </div>
-                                        );
-                                    })}
-                                </div>
-
-                                {renderPanelFooter(l2Counts, existingCounts.l2 || {})}
-                            </div>
-
                             {/* Positive Drivers (AU..BM) */}
                             <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '12px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column' }}>
                                 <div style={{ marginBottom: '8px' }}>
@@ -480,6 +880,91 @@ export const WeightageModal: React.FC<Props> = ({
 
                                 {renderPanelFooter(positiveCounts, existingCounts.positive || {})}
                             </div>
+
+                            {/* L2 Complaint Groups */}
+                            <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '12px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column' }}>
+                                <div style={{ marginBottom: '8px' }}>
+                                    <h4 style={{ margin: '0 0 2px 0', fontSize: '14px', color: '#1e293b', fontWeight: 700 }}>
+                                        Complaint Groups (L2: DF..EM)
+                                    </h4>
+                                    <p style={{ margin: 0, fontSize: '11px', color: '#64748b' }}>
+                                        {mode === 'add'
+                                            ? 'Enter count to ADD (placed in empty slot DF..EM, max 4/row, no dupes).'
+                                            : 'Enter count to DELETE (clears rightmost slot EM..DF first + follow-ups).'}
+                                    </p>
+                                </div>
+
+                                <div style={{ maxHeight: '380px', overflowY: 'auto', flex: 1, paddingRight: '4px' }}>
+                                    {L2_GROUPS.map(name => {
+                                        const isChecked = l2Counts[name] !== undefined;
+                                        const existing = existingCounts.l2?.[name] || 0;
+                                        const entered = isChecked ? Math.max(0, Math.floor(Number(l2Counts[name]) || 0)) : 0;
+                                        const previewTarget = mode === 'add'
+                                            ? existing + entered
+                                            : existing - Math.min(entered, existing);
+
+                                        return (
+                                            <div
+                                                key={name}
+                                                style={{
+                                                    display: 'flex',
+                                                    alignItems: 'center',
+                                                    gap: '8px',
+                                                    marginBottom: '6px',
+                                                    padding: '4px 6px',
+                                                    borderRadius: '6px',
+                                                    background: isChecked ? '#ffffff' : 'transparent',
+                                                    border: isChecked ? '1px solid #cbd5e1' : '1px solid transparent'
+                                                }}
+                                            >
+                                                <button
+                                                    type="button"
+                                                    onClick={() => toggleL2(name)}
+                                                    style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: 0 }}
+                                                >
+                                                    {isChecked
+                                                        ? <CheckSquare size={16} color="#2563eb" />
+                                                        : <Square size={16} color="#94a3b8" />}
+                                                </button>
+                                                <div style={{ flex: 1, minWidth: 0 }}>
+                                                    <span style={{ fontSize: '12.5px', color: '#0f172a', fontWeight: isChecked ? 600 : 400 }}>
+                                                        {name}
+                                                    </span>
+                                                    <span style={{ fontSize: '11px', color: '#64748b', marginLeft: '6px' }}>
+                                                        (existing: {existing})
+                                                    </span>
+                                                    {isChecked && (
+                                                        <span style={{
+                                                            fontSize: '11px',
+                                                            marginLeft: '6px',
+                                                            fontWeight: 700,
+                                                            color: mode === 'add' ? '#16a34a' : '#dc2626'
+                                                        }}>
+                                                            → {previewTarget}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                {isChecked && (
+                                                    <input
+                                                        type="number"
+                                                        min="0"
+                                                        step="1"
+                                                        value={l2Counts[name] === 0 ? '' : l2Counts[name]}
+                                                        onChange={e => setL2Counts(p => ({
+                                                            ...p,
+                                                            [name]: Math.max(0, Math.floor(Number(e.target.value) || 0))
+                                                        }))}
+                                                        style={countInputStyle}
+                                                        placeholder={mode === 'add' ? 'add' : 'delete'}
+                                                    />
+                                                )}
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+
+                                {renderPanelFooter(l2Counts, existingCounts.l2 || {})}
+                            </div>
                         </div>
                     )}
 
@@ -517,30 +1002,29 @@ export const WeightageModal: React.FC<Props> = ({
                                                 key={name}
                                                 style={{
                                                     display: 'flex',
-                                                    alignItems: 'center',
-                                                    gap: '8px',
-                                                    marginBottom: '6px',
-                                                    padding: '4px 6px',
+                                                    flexDirection: 'column',
+                                                    marginBottom: '8px',
+                                                    padding: '6px 8px',
                                                     borderRadius: '6px',
                                                     background: isChecked ? '#ffffff' : 'transparent',
                                                     border: isChecked ? '1px solid #cbd5e1' : '1px solid transparent'
                                                 }}
                                             >
-                                                <button
-                                                    type="button"
-                                                    onClick={() => toggleServicePos(name)}
-                                                    style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: 0 }}
-                                                >
-                                                    {isChecked
-                                                        ? <CheckSquare size={16} color="#2563eb" />
-                                                        : <Square size={16} color="#94a3b8" />}
-                                                </button>
-                                                <div style={{ flex: 1, minWidth: 0 }}>
-                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                        <span style={{ fontSize: '12.5px', color: '#0f172a', fontWeight: isChecked ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={name}>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => toggleServicePos(name)}
+                                                        style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: 0 }}
+                                                    >
+                                                        {isChecked
+                                                            ? <CheckSquare size={16} color="#2563eb" />
+                                                            : <Square size={16} color="#94a3b8" />}
+                                                    </button>
+                                                    <div style={{ flex: 1, minWidth: 0 }}>
+                                                        <span style={{ fontSize: '12.5px', color: '#0f172a', fontWeight: isChecked ? 600 : 400 }}>
                                                             {name}
                                                         </span>
-                                                        <span style={{ fontSize: '11px', color: '#64748b' }}>
+                                                        <span style={{ fontSize: '11px', color: '#64748b', marginLeft: '6px' }}>
                                                             (existing: {existing})
                                                         </span>
                                                         {isChecked && (
@@ -553,23 +1037,25 @@ export const WeightageModal: React.FC<Props> = ({
                                                             </span>
                                                         )}
                                                     </div>
-                                                    <div style={{ fontSize: '10.5px', color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={colName}>
+                                                    {isChecked && (
+                                                        <input
+                                                            type="number"
+                                                            min="0"
+                                                            step="1"
+                                                            value={servicePositiveCounts[name] === 0 ? '' : servicePositiveCounts[name]}
+                                                            onChange={e => setServicePositiveCounts(p => ({
+                                                                ...p,
+                                                                [name]: Math.max(0, Math.floor(Number(e.target.value) || 0))
+                                                            }))}
+                                                            style={countInputStyle}
+                                                            placeholder={mode === 'add' ? 'add' : 'delete'}
+                                                        />
+                                                    )}
+                                                </div>
+                                                {colName && (
+                                                    <div style={{ fontSize: '10.5px', color: '#94a3b8', marginTop: '2px', marginLeft: '24px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={colName}>
                                                         ↳ {colName}
                                                     </div>
-                                                </div>
-                                                {isChecked && (
-                                                    <input
-                                                        type="number"
-                                                        min="0"
-                                                        step="1"
-                                                        value={servicePositiveCounts[name] === 0 ? '' : servicePositiveCounts[name]}
-                                                        onChange={e => setServicePositiveCounts(p => ({
-                                                            ...p,
-                                                            [name]: Math.max(0, Math.floor(Number(e.target.value) || 0))
-                                                        }))}
-                                                        style={countInputStyle}
-                                                        placeholder={mode === 'add' ? 'add' : 'delete'}
-                                                    />
                                                 )}
                                             </div>
                                         );
@@ -579,7 +1065,7 @@ export const WeightageModal: React.FC<Props> = ({
                                 {renderPanelFooter(servicePositiveCounts, existingCounts.servicePositive || {})}
                             </div>
 
-                            {/* Service Negative Detractors */}
+                            {/* Service Negative Drivers */}
                             <div style={{ background: '#f8fafc', padding: '16px', borderRadius: '12px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column' }}>
                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
                                     <h4 style={{ margin: 0, fontSize: '14px', color: '#1e293b', fontWeight: 700 }}>
@@ -597,7 +1083,7 @@ export const WeightageModal: React.FC<Props> = ({
 
                                 <div style={{ maxHeight: '380px', overflowY: 'auto', flex: 1, paddingRight: '4px' }}>
                                     {SERVICE_NEGATIVE_GROUPS.map(name => {
-                                        const colName = WORKSHOP_NEGATIVE_L2_TO_COL[name];
+                                        const colName = resolveServiceNegCol(name);
                                         const isChecked = serviceNegativeCounts[name] !== undefined;
                                         const existing = existingCounts.serviceNegative?.[name] || 0;
                                         const entered = isChecked ? Math.max(0, Math.floor(Number(serviceNegativeCounts[name]) || 0)) : 0;
@@ -610,30 +1096,29 @@ export const WeightageModal: React.FC<Props> = ({
                                                 key={name}
                                                 style={{
                                                     display: 'flex',
-                                                    alignItems: 'center',
-                                                    gap: '8px',
-                                                    marginBottom: '6px',
-                                                    padding: '4px 6px',
+                                                    flexDirection: 'column',
+                                                    marginBottom: '8px',
+                                                    padding: '6px 8px',
                                                     borderRadius: '6px',
                                                     background: isChecked ? '#ffffff' : 'transparent',
                                                     border: isChecked ? '1px solid #cbd5e1' : '1px solid transparent'
                                                 }}
                                             >
-                                                <button
-                                                    type="button"
-                                                    onClick={() => toggleServiceNeg(name)}
-                                                    style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: 0 }}
-                                                >
-                                                    {isChecked
-                                                        ? <CheckSquare size={16} color="#2563eb" />
-                                                        : <Square size={16} color="#94a3b8" />}
-                                                </button>
-                                                <div style={{ flex: 1, minWidth: 0 }}>
-                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                        <span style={{ fontSize: '12.5px', color: '#0f172a', fontWeight: isChecked ? 600 : 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={name}>
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => toggleServiceNeg(name)}
+                                                        style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: 0 }}
+                                                    >
+                                                        {isChecked
+                                                            ? <CheckSquare size={16} color="#2563eb" />
+                                                            : <Square size={16} color="#94a3b8" />}
+                                                    </button>
+                                                    <div style={{ flex: 1, minWidth: 0 }}>
+                                                        <span style={{ fontSize: '12.5px', color: '#0f172a', fontWeight: isChecked ? 600 : 400 }}>
                                                             {name}
                                                         </span>
-                                                        <span style={{ fontSize: '11px', color: '#64748b' }}>
+                                                        <span style={{ fontSize: '11px', color: '#64748b', marginLeft: '6px' }}>
                                                             (existing: {existing})
                                                         </span>
                                                         {isChecked && (
@@ -646,23 +1131,25 @@ export const WeightageModal: React.FC<Props> = ({
                                                             </span>
                                                         )}
                                                     </div>
-                                                    <div style={{ fontSize: '10.5px', color: '#94a3b8', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={colName}>
+                                                    {isChecked && (
+                                                        <input
+                                                            type="number"
+                                                            min="0"
+                                                            step="1"
+                                                            value={serviceNegativeCounts[name] === 0 ? '' : serviceNegativeCounts[name]}
+                                                            onChange={e => setServiceNegativeCounts(p => ({
+                                                                ...p,
+                                                                [name]: Math.max(0, Math.floor(Number(e.target.value) || 0))
+                                                            }))}
+                                                            style={countInputStyle}
+                                                            placeholder={mode === 'add' ? 'add' : 'delete'}
+                                                        />
+                                                    )}
+                                                </div>
+                                                {colName && (
+                                                    <div style={{ fontSize: '10.5px', color: '#94a3b8', marginTop: '2px', marginLeft: '24px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={colName}>
                                                         ↳ {colName}
                                                     </div>
-                                                </div>
-                                                {isChecked && (
-                                                    <input
-                                                        type="number"
-                                                        min="0"
-                                                        step="1"
-                                                        value={serviceNegativeCounts[name] === 0 ? '' : serviceNegativeCounts[name]}
-                                                        onChange={e => setServiceNegativeCounts(p => ({
-                                                            ...p,
-                                                            [name]: Math.max(0, Math.floor(Number(e.target.value) || 0))
-                                                        }))}
-                                                        style={countInputStyle}
-                                                        placeholder={mode === 'add' ? 'add' : 'delete'}
-                                                    />
                                                 )}
                                             </div>
                                         );

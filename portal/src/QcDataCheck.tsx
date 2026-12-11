@@ -38,6 +38,9 @@ import {
     WORKSHOP_POSITIVE_L2_TO_L3,
     WORKSHOP_NEGATIVE_L2_TO_COL,
     WORKSHOP_NEGATIVE_L2_TO_L3,
+    resolveServiceNegL2,
+    resolveServiceNegCol,
+    resolveServiceNegL3,
     findWorkshopDriverForVerbatim,
     findWorkshopDriverForPhrase,
     pickWorkshopVerbatimForDriver,
@@ -74,6 +77,8 @@ import {
     pickVerbatimForDriver
 } from './positiveDrivers';
 
+export const BRAND_COL = 'BRAND & MODEL (Qualifying Question)';
+
 interface FillReport {
     status: 'success' | 'partial' | 'failed';
     mode: 'add' | 'decrease';
@@ -81,8 +86,13 @@ interface FillReport {
     requested: number;
     done: number;
     reasons: string[];
+    brand?: string;
+    // ✅ NEW
+    positiveRequested?: number;
+    positiveFilled?: number;
+    negativeRequested?: number;
+    negativeFilled?: number;
 }
-
 /**
  * Maps an L2 complaint group name → the matching positive driver key used in
  * POSITIVE_DRIVER_L2_TO_L3. Returns null when there is no topic-relevant
@@ -1985,8 +1995,8 @@ function computeExistingCounts(rows: Record<string, any>[], columns: string[]): 
 
     const serviceNegative: Record<string, number> = {};
     SERVICE_NEGATIVE_GROUPS.forEach(name => {
-        const col = WORKSHOP_NEGATIVE_L2_TO_COL[name];
-        const targetCol = columns.find(c => c === col) || col;
+        const col = resolveServiceNegCol(name);
+        const targetCol = col ? (columns.find(c => c === col) || columns.find(c => c.trim().toLowerCase() === col.trim().toLowerCase()) || col) : undefined;
         serviceNegative[name] = targetCol
             ? rows.reduce((acc, r) => acc + (isEmpty(r[targetCol]) ? 0 : 1), 0)
             : 0;
@@ -2210,10 +2220,33 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
         };
     }, [fillReport, fillPaused]);
 
+    const [selectedBrand, setSelectedBrand] = useState<string>('all');
+
+    const availableBrands = useMemo(() => {
+        const set = new Set<string>();
+        rows.forEach(r => {
+            const val = String(r[BRAND_COL] ?? '').trim();
+            if (val) set.add(val);
+        });
+        return Array.from(set).sort((a, b) => a.localeCompare(b));
+    }, [rows]);
+
     const handleOpenWeightModal = () => {
-        const counts = computeExistingCounts(rows, columns);
+        const targetRows = selectedBrand === 'all'
+            ? rows
+            : rows.filter(r => String(r[BRAND_COL] ?? '').trim().toLowerCase() === selectedBrand.toLowerCase());
+        const counts = computeExistingCounts(targetRows, columns);
         setExistingCounts(counts);
         setShowWeightModal(true);
+    };
+
+    const handleBrandChange = (brand: string) => {
+        setSelectedBrand(brand);
+        const targetRows = brand === 'all'
+            ? rows
+            : rows.filter(r => String(r[BRAND_COL] ?? '').trim().toLowerCase() === brand.toLowerCase());
+        const counts = computeExistingCounts(targetRows, columns);
+        setExistingCounts(counts);
     };
 
     // Common Data Sources & Dependent Filter State
@@ -2825,11 +2858,115 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
         const totalRows = rows.length;
         if (totalRows === 0) return;
 
-        // ── AUTO-FILL REPORTING: baseline before any changes ─────────────────
-        const before = computeExistingCounts(rows, columns);
+        // ── SHORTFALL BREAKDOWN: why each requested cell wasn't filled ───────
+        const shortfall = {
+            rowFull: 0,        // hit per-row maximum (driver / L2 cap)
+            wrongTier: 0,      // detractor row (no positives) or workshop row wrong tier
+            cellHasValue: 0,   // target column already had a value
+            oppositeHalf: 0,   // row already had a value in the opposite half (mutual exclusion)
+            noEmptySlot: 0,    // no empty companion cell / no slot for the phrase
+            noPhrase: 0,       // phrase generator returned null (no distinct phrase left)
+            noEligibleRow: 0   // never got a turn — all rows already occupied by other brand/kind
+        };
+        const halfStats = {
+            posRequested: 0,
+            posFilled: 0,
+            negRequested: 0,
+            negFilled: 0
+        };
+
+        const findSheetCol = (target: string | undefined): string | undefined => {
+            if (!target) return undefined;
+            return columns.find(c => c === target) ||
+                columns.find(c => c.trim().toLowerCase() === target.trim().toLowerCase());
+        };
+
+        // ── FEATURE 4: Capacity validation with toast ────────────────────────
+        const brand = payload.brand || 'all';
+        const brandMask: boolean[] = rows.map(r =>
+            brand === 'all' ||
+            String(r[BRAND_COL] ?? '').trim().toLowerCase() === brand.toLowerCase()
+        );
+
+        const eligibleRows = brandMask.filter(Boolean).length;
+        if (eligibleRows === 0) {
+            setFillReport({
+                status: 'failed',
+                mode: payload.mode,
+                category: payload.category,
+                requested: 0,
+                done: 0,
+                brand,
+                reasons: [`No rows found for brand "${brand}".`]
+            });
+            return;
+        }
 
         const mode = payload.mode; // 'add' | 'decrease'
         const category = payload.category; // 'service' | 'product'
+
+        let posTotal = 0;
+        let negTotal = 0;
+
+
+        if (category === 'product') {
+            for (const v of Object.values(payload.positiveWeights || {})) posTotal += Math.max(0, Math.floor(Number(v) || 0));
+            for (const v of Object.values(payload.l2Weights || {})) negTotal += Math.max(0, Math.floor(Number(v) || 0));
+        } else {
+            for (const v of Object.values(payload.servicePositiveWeights || {})) posTotal += Math.max(0, Math.floor(Number(v) || 0));
+            for (const v of Object.values(payload.serviceNegativeWeights || {})) negTotal += Math.max(0, Math.floor(Number(v) || 0));
+        }
+
+        if (mode === 'add') {
+            if (posTotal > eligibleRows) {
+                setFillReport({
+                    status: 'failed',
+                    mode,
+                    category,
+                    requested: posTotal + negTotal,
+                    done: 0,
+                    brand,
+                    reasons: [`Positive fills requested: ${posTotal}, available: ${eligibleRows}, over by ${posTotal - eligibleRows}.`]
+                });
+                return;
+            }
+
+            if (negTotal > eligibleRows) {
+                setFillReport({
+                    status: 'failed',
+                    mode,
+                    category,
+                    requested: posTotal + negTotal,
+                    done: 0,
+                    brand,
+                    reasons: [`Negative fills requested: ${negTotal}, available: ${eligibleRows}, over by ${negTotal - eligibleRows}.`]
+                });
+                return;
+            }
+
+            if (posTotal + negTotal > eligibleRows) {
+                const sum = posTotal + negTotal;
+                setFillReport({
+                    status: 'failed',
+                    mode,
+                    category,
+                    requested: sum,
+                    done: 0,
+                    brand,
+                    reasons: [`Combined requested fills: ${posTotal} positive + ${negTotal} negative = ${sum}; only ${eligibleRows} row(s) available for brand "${brand}"; over by ${sum - eligibleRows}. A row cannot hold both a passive and an issue.`]
+                });
+                return;
+            }
+        }
+        if (category === 'product') {
+            halfStats.posRequested = posTotal;
+            halfStats.negRequested = negTotal;
+        } else {
+            halfStats.posRequested = posTotal;
+            halfStats.negRequested = negTotal;
+        }
+        // ── AUTO-FILL REPORTING: baseline before any changes ─────────────────
+        const before = computeExistingCounts(rows, columns);
         const pick = <T,>(a: T[]) => a[Math.floor(Math.random() * a.length)];
 
         const isEmpty = (v: any) =>
@@ -2848,61 +2985,50 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
             if (nm) l2SlotCols.push(nm);
         }
 
-        // ── AUTO-FILL REPORTING: requested = sum of the payload weights ───────
-        let requested = 0;
-        if (category === 'service') {
-            for (const v of Object.values(payload.servicePositiveWeights || {})) requested += Math.max(0, Math.floor(Number(v) || 0));
-            for (const v of Object.values(payload.serviceNegativeWeights || {})) requested += Math.max(0, Math.floor(Number(v) || 0));
-        } else {
-            for (const v of Object.values(payload.l2Weights || {})) requested += Math.max(0, Math.floor(Number(v) || 0));
-            for (const v of Object.values(payload.positiveWeights || {})) requested += Math.max(0, Math.floor(Number(v) || 0));
-        }
-
+        let requested = posTotal + negTotal;
         const reasons: string[] = [];
 
         // ── Auto-fill reporting: pre-flight diagnostics ──────────────────────
         if (category === 'service') {
-            // Rows without a Workshop rating (A1/A2) are skipped by the filler
             let emptyWorkshopRating = 0;
-            for (const r of rows) {
-                if (getWorkshopTier(r) === null) emptyWorkshopRating++;
+            for (let r = 0; r < totalRows; r++) {
+                if (brandMask[r] && getWorkshopTier(rows[r]) === null) emptyWorkshopRating++;
             }
             if (emptyWorkshopRating > 0) {
-                reasons.push(`${emptyWorkshopRating} of ${totalRows} rows have an empty Workshop rating (BR/BS), so they were skipped.`);
+                reasons.push(`${emptyWorkshopRating} of ${eligibleRows} eligible rows have an empty Workshop rating (BR/BS), so they were skipped.`);
             }
 
-            // Requested service driver columns that aren't in the uploaded file
             const missingServiceCols: string[] = [];
             for (const [name, raw] of Object.entries(payload.servicePositiveWeights || {})) {
                 if (Math.floor(Number(raw) || 0) <= 0) continue;
                 const col = WORKSHOP_POSITIVE_L2_TO_COL[name];
-                if (col && !columns.includes(col)) missingServiceCols.push(col);
+                if (col && !findSheetCol(col)) missingServiceCols.push(col);
             }
             for (const [name, raw] of Object.entries(payload.serviceNegativeWeights || {})) {
                 if (Math.floor(Number(raw) || 0) <= 0) continue;
-                const col = WORKSHOP_NEGATIVE_L2_TO_COL[name];
-                if (col && !columns.includes(col)) missingServiceCols.push(col);
+                const col = resolveServiceNegCol(name);
+                if (col && !findSheetCol(col)) missingServiceCols.push(col);
             }
             if (missingServiceCols.length > 0) {
                 reasons.push(`Requested service driver columns are not present in the file: ${Array.from(new Set(missingServiceCols)).join(', ')}.`);
             }
         } else {
-            // Rows without a Product rating default to Promoter and may be filled incorrectly
             const prodRatingColMatch = (c: string) =>
                 c === 'X' ||
                 /^1\.\s*will you recommend your vehicle/i.test(c) ||
                 /^2\.\s*on a scale of 0 to 10/i.test(c) ||
                 /^2\.\s*likely to recommend vehicle/i.test(c);
             let emptyProdRating = 0;
-            for (const r of rows) {
-                const hasRating = Object.keys(r).some(k => prodRatingColMatch(k) && !isEmpty(r[k]));
-                if (!hasRating) emptyProdRating++;
+            for (let r = 0; r < totalRows; r++) {
+                if (brandMask[r]) {
+                    const hasRating = Object.keys(rows[r]).some(k => prodRatingColMatch(k) && !isEmpty(rows[r][k]));
+                    if (!hasRating) emptyProdRating++;
+                }
             }
             if (emptyProdRating > 0) {
-                reasons.push(`${emptyProdRating} of ${totalRows} rows have an empty Product rating, so they default to Promoter and may be filled incorrectly.`);
+                reasons.push(`${emptyProdRating} of ${eligibleRows} eligible rows have an empty Product rating, so they default to Promoter and may be filled incorrectly.`);
             }
 
-            // Requested product driver columns that aren't in the uploaded file
             const missingProdCols: string[] = [];
             for (const [driverName, raw] of Object.entries(payload.positiveWeights || {})) {
                 if (Math.floor(Number(raw) || 0) <= 0) continue;
@@ -2913,7 +3039,6 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                 reasons.push(`Requested product driver columns are not present in the file: ${Array.from(new Set(missingProdCols)).join(', ')}.`);
             }
 
-            // Product L2 requested but the file has no L2 slot columns (DF..EM)
             const l2Requested = Object.values(payload.l2Weights || {}).some(v => Math.floor(Number(v) || 0) > 0);
             if (l2Requested && l2SlotCols.length === 0) {
                 reasons.push('No L2 could be placed: the uploaded file has no L2 complaint-group columns (DF..EM).');
@@ -2930,7 +3055,7 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
             )
         }));
 
-        const addedL2sByRow = new Map<number, string[]>();   // ordered, no dupes
+        const addedL2sByRow = new Map<number, string[]>();
 
         const markL2Added = (r: number, l2Name: string) => {
             if (!addedL2sByRow.has(r)) addedL2sByRow.set(r, []);
@@ -2942,95 +3067,157 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
         if (payload.category === 'service') {
             const addedPositiveByRow = new Set<number>();
             const addedNegativeByRow = new Set<number>();
+            const posUsedRows = new Set<number>();
+            const negUsedRows = new Set<number>();
+
+            const servicePosColNames = Object.values(WORKSHOP_POSITIVE_L2_TO_COL);
+            const serviceNegColNames = Object.values(WORKSHOP_NEGATIVE_L2_TO_COL);
+            const rowHasManualServiceNeg = (row: Record<string, any>) => serviceNegColNames.some(c => !isEmptyCell(row[c]));
+            const rowHasManualServicePos = (row: Record<string, any>) => servicePosColNames.some(c => !isEmptyCell(row[c]));
 
             if (mode === 'add') {
-                // ── SERVICE DRIVERS (shuffled drivers AND shuffled rows, max 3 per row) ──
-                {
-                    const MAX_DRIVERS_PER_ROW = 3;
-                    type Item = { kind: 'pos' | 'neg'; name: string };
-                    const queue: Item[] = [];
+                const MAX_DRIVERS_PER_ROW = 3;
+                const n = newRows.length;
 
-                    for (const [name, raw] of Object.entries(payload.servicePositiveWeights || {})) {
-                        const cnt = Math.floor(Number(raw) || 0);
-                        const col = WORKSHOP_POSITIVE_L2_TO_COL[name];
-                        if (cnt <= 0 || !col || !columns.includes(col)) continue;
-                        if (!(WORKSHOP_POSITIVE_L2_TO_L3[name] || []).length) continue;
-                        for (let i = 0; i < cnt; i++) queue.push({ kind: 'pos', name });
+                const shuffle = <T,>(arr: T[]) => {
+                    for (let i = arr.length - 1; i > 0; i--) {
+                        const j = Math.floor(Math.random() * (i + 1));
+                        [arr[i], arr[j]] = [arr[j], arr[i]];
                     }
-                    for (const [name, raw] of Object.entries(payload.serviceNegativeWeights || {})) {
-                        const cnt = Math.floor(Number(raw) || 0);
-                        const col = WORKSHOP_NEGATIVE_L2_TO_COL[name];
-                        if (cnt <= 0 || !col || !columns.includes(col)) continue;
-                        if (!(WORKSHOP_NEGATIVE_L2_TO_L3[name] || []).length) continue;
-                        for (let i = 0; i < cnt; i++) queue.push({ kind: 'neg', name });
+                };
+
+                const tier: ('positive' | 'negative' | null)[] = new Array(n);
+                const used: number[] = new Array(n);
+                for (let r = 0; r < n; r++) {
+                    tier[r] = getWorkshopTier(newRows[r]);
+                    used[r] = countFilledDrivers(newRows[r], WORKSHOP_POSITIVE_L2_TO_COL)
+                        + countFilledDrivers(newRows[r], WORKSHOP_NEGATIVE_L2_TO_COL);
+                }
+
+                // 1. Fill Service Positive FIRST (OK..OW)
+                const posQueue: string[] = [];
+                for (const [name, raw] of Object.entries(payload.servicePositiveWeights || {})) {
+                    const cnt = Math.floor(Number(raw) || 0);
+                    const col = findSheetCol(WORKSHOP_POSITIVE_L2_TO_COL[name]);
+                    if (cnt <= 0 || !col) continue;
+                    if (!(WORKSHOP_POSITIVE_L2_TO_L3[name] || []).length) continue;
+                    for (let i = 0; i < cnt; i++) posQueue.push(name);
+                }
+                shuffle(posQueue);
+
+                let posRowOrder: number[] = [];
+                let posPtr = 0;
+                const refillPos = () => {
+                    posRowOrder = Array.from({ length: n }, (_, i) => i);
+                    shuffle(posRowOrder);
+                    posPtr = 0;
+                };
+                refillPos();
+
+                let posNotPlaced = 0;
+                for (const name of posQueue) {
+                    const col = findSheetCol(WORKSHOP_POSITIVE_L2_TO_COL[name])!;
+                    const oppositeCol = findSheetCol(WORKSHOP_NEGATIVE_L2_TO_COL[name]);
+                    const pool = WORKSHOP_POSITIVE_L2_TO_L3[name];
+
+                    let placed = false;
+                    // Track the most specific reason for THIS unplaced item
+                    let lastReason: keyof typeof shortfall = 'noEligibleRow';
+
+                    for (let step = 0; step < n; step++) {
+                        if (posPtr >= n) refillPos();
+                        const r = posRowOrder[posPtr++];
+
+                        if (!brandMask[r]) { lastReason = 'noEligibleRow'; continue; }
+                        if (tier[r] !== 'positive') { lastReason = 'wrongTier'; continue; }
+                        if (used[r] >= MAX_DRIVERS_PER_ROW) { lastReason = 'rowFull'; continue; }
+
+                        const row = newRows[r];
+                        if (rowHasManualServiceNeg(row)) { lastReason = 'oppositeHalf'; continue; }
+                        if (!isEmptyCell(row[col])) { lastReason = 'cellHasValue'; continue; }
+                        if (oppositeCol && !isEmptyCell(row[oppositeCol])) { lastReason = 'oppositeHalf'; continue; }
+
+                        row[col] = pool[Math.floor(Math.random() * pool.length)];
+                        ensureAutoVerbatimSet(row).add(col);
+                        used[r]++;
+                        posUsedRows.add(r);
+                        addedPositiveByRow.add(r);
+                        halfStats.posFilled++;  // ← add this
+                        placed = true;
+                        break;
                     }
-
-                    const shuffle = <T,>(arr: T[]) => {
-                        for (let i = arr.length - 1; i > 0; i--) {
-                            const j = Math.floor(Math.random() * (i + 1));
-                            [arr[i], arr[j]] = [arr[j], arr[i]];
-                        }
-                    };
-                    shuffle(queue);
-
-                    const n = newRows.length;
-                    const tier: ('positive' | 'negative' | null)[] = new Array(n);
-                    const used: number[] = new Array(n);
-                    for (let r = 0; r < n; r++) {
-                        tier[r] = getWorkshopTier(newRows[r]);
-                        used[r] = countFilledDrivers(newRows[r], WORKSHOP_POSITIVE_L2_TO_COL)
-                            + countFilledDrivers(newRows[r], WORKSHOP_NEGATIVE_L2_TO_COL);
-                    }
-
-                    // Random row order. Each pass visits every row once, then reshuffles
-                    let rowOrder: number[] = [];
-                    let ptr = 0;
-                    const refill = () => {
-                        rowOrder = Array.from({ length: n }, (_, i) => i);
-                        shuffle(rowOrder);
-                        ptr = 0;
-                    };
-                    refill();
-
-                    let notPlaced = 0;
-                    for (const item of queue) {
-                        const col = item.kind === 'pos'
-                            ? WORKSHOP_POSITIVE_L2_TO_COL[item.name]
-                            : WORKSHOP_NEGATIVE_L2_TO_COL[item.name];
-                        const oppositeCol = item.kind === 'pos'
-                            ? WORKSHOP_NEGATIVE_L2_TO_COL[item.name]
-                            : WORKSHOP_POSITIVE_L2_TO_COL[item.name];
-                        const pool = item.kind === 'pos'
-                            ? WORKSHOP_POSITIVE_L2_TO_L3[item.name]
-                            : WORKSHOP_NEGATIVE_L2_TO_L3[item.name];
-
-                        let placed = false;
-                        for (let step = 0; step < n; step++) {
-                            if (ptr >= n) refill();
-                            const r = rowOrder[ptr++];
-
-                            if (tier[r] === null) continue;
-                            if (item.kind === 'pos' && tier[r] !== 'positive') continue;
-                            if (used[r] >= MAX_DRIVERS_PER_ROW) continue;
-
-                            const row = newRows[r];
-                            if (!isEmptyCell(row[col])) continue;                       // already has this driver
-                            if (oppositeCol && !isEmptyCell(row[oppositeCol])) continue; // don't praise and complain about the same L2
-
-                            row[col] = pool[Math.floor(Math.random() * pool.length)];
-                            ensureAutoVerbatimSet(row).add(col);
-                            used[r]++;
-                            (item.kind === 'pos' ? addedPositiveByRow : addedNegativeByRow).add(r);
-                            placed = true;
-                            break;
-                        }
-                        if (!placed) notPlaced++;
-                    }
-                    if (notPlaced > 0) {
-                        console.warn(`[Service fill] ${notPlaced} requested fills could not be placed.`);
+                    if (!placed) {
+                        posNotPlaced++;
+                        shortfall[lastReason]++;
                     }
                 }
-                // Auto-fill remaining (only in Add mode)
+                if (posNotPlaced > 0) {
+                    console.warn(`[Service Positive fill] ${posNotPlaced} requested fills could not be placed.`);
+                }
+
+                // 2. Fill Service Negative SECOND (OX..PL)
+                const negQueue: string[] = [];
+                for (const [name, raw] of Object.entries(payload.serviceNegativeWeights || {})) {
+                    const cnt = Math.floor(Number(raw) || 0);
+                    const col = findSheetCol(resolveServiceNegCol(name));
+                    if (cnt <= 0 || !col) continue;
+                    if (!resolveServiceNegL3(name).length) continue;
+                    for (let i = 0; i < cnt; i++) negQueue.push(name);
+                }
+                shuffle(negQueue);
+
+                let negRowOrder: number[] = [];
+                let negPtr = 0;
+                const refillNeg = () => {
+                    negRowOrder = Array.from({ length: n }, (_, i) => i);
+                    shuffle(negRowOrder);
+                    negPtr = 0;
+                };
+                refillNeg();
+
+                let negNotPlaced = 0;
+                for (const name of negQueue) {
+                    const l2Key = resolveServiceNegL2(name);
+                    const col = findSheetCol(resolveServiceNegCol(name))!;
+                    const oppositeCol = findSheetCol(WORKSHOP_POSITIVE_L2_TO_COL[l2Key]);
+                    const pool = resolveServiceNegL3(name);
+
+                    let placed = false;
+                    let lastReason: keyof typeof shortfall = 'noEligibleRow';
+
+                    for (let step = 0; step < n; step++) {
+                        if (negPtr >= n) refillNeg();
+                        const r = negRowOrder[negPtr++];
+
+                        if (!brandMask[r]) { lastReason = 'noEligibleRow'; continue; }
+                        if (posUsedRows.has(r)) { lastReason = 'oppositeHalf'; continue; }
+                        if (tier[r] === null) { lastReason = 'wrongTier'; continue; }
+                        if (used[r] >= MAX_DRIVERS_PER_ROW) { lastReason = 'rowFull'; continue; }
+
+                        const row = newRows[r];
+                        if (rowHasManualServicePos(row)) { lastReason = 'oppositeHalf'; continue; }
+                        if (!isEmptyCell(row[col])) { lastReason = 'cellHasValue'; continue; }
+                        if (oppositeCol && !isEmptyCell(row[oppositeCol])) { lastReason = 'oppositeHalf'; continue; }
+
+                        row[col] = pool[Math.floor(Math.random() * pool.length)];
+                        ensureAutoVerbatimSet(row).add(col);
+                        used[r]++;
+                        negUsedRows.add(r);
+                        addedNegativeByRow.add(r);
+                        halfStats.negFilled++;  // ← add this
+                        placed = true;
+                        break;
+                    }
+                    if (!placed) {
+                        negNotPlaced++;
+                        shortfall[lastReason]++;
+                    }
+                }
+                if (negNotPlaced > 0) {
+                    console.warn(`[Service Negative fill] ${negNotPlaced} requested fills could not be placed.`);
+                }
+
+                // 3. Auto-fill remaining
                 if (payload.autoFillRemaining) {
                     const posKeys = Object.keys(WORKSHOP_POSITIVE_L2_TO_COL);
                     const negKeys = Object.keys(WORKSHOP_NEGATIVE_L2_TO_COL);
@@ -3042,6 +3229,7 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                     const fillNeg = hasConfiguredNeg || !hasConfiguredPos;
 
                     newRows.forEach((r, rowIdx) => {
+                        if (!brandMask[rowIdx]) return;
                         let driverColsFilled = 0;
                         for (const c of Object.values(WORKSHOP_POSITIVE_L2_TO_COL)) {
                             if (!isEmptyCell(r[c])) driverColsFilled++;
@@ -3051,7 +3239,7 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                         }
                         if (driverColsFilled >= 3) return;
 
-                        if (fillPos && getWorkshopTier(r) === 'positive') {
+                        if (fillPos && !negUsedRows.has(rowIdx) && !rowHasManualServiceNeg(r) && getWorkshopTier(r) === 'positive') {
                             const randomL2 = pick(posKeys);
                             const col = WORKSHOP_POSITIVE_L2_TO_COL[randomL2];
                             const targetCol = columns.find(c => c === col) || col;
@@ -3059,10 +3247,10 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                             if (targetCol && l3List.length > 0 && isEmptyCell(r[targetCol])) {
                                 r[targetCol] = pick(l3List);
                                 ensureAutoVerbatimSet(r).add(targetCol);
+                                posUsedRows.add(rowIdx);
                                 addedPositiveByRow.add(rowIdx);
                             }
-                        }
-                        if (fillNeg && getWorkshopTier(r) !== null) {
+                        } else if (fillNeg && !posUsedRows.has(rowIdx) && !rowHasManualServicePos(r) && getWorkshopTier(r) !== null) {
                             const randomL2 = pick(negKeys);
                             const col = WORKSHOP_NEGATIVE_L2_TO_COL[randomL2];
                             const targetCol = columns.find(c => c === col) || col;
@@ -3070,6 +3258,7 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                             if (targetCol && l3List.length > 0 && isEmptyCell(r[targetCol])) {
                                 r[targetCol] = pick(l3List);
                                 ensureAutoVerbatimSet(r).add(targetCol);
+                                negUsedRows.add(rowIdx);
                                 addedNegativeByRow.add(rowIdx);
                             }
                         }
@@ -3079,16 +3268,17 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                 // Run the column-first verbatim fill for ALL rows at once
                 applyServiceVerbatimsColumnFirst(newRows, addedPositiveByRow, addedNegativeByRow);
             } else {
-                // decrease
+                // decrease (filtered by brandMask)
                 const decreaseDriverColumn = (targetCol: string, entered: number) => {
                     if (!targetCol || entered <= 0) return;
                     let existing = 0;
                     for (let i = 0; i < totalRows; i++) {
-                        if (!isEmpty(newRows[i][targetCol])) existing++;
+                        if (brandMask[i] && !isEmpty(newRows[i][targetCol])) existing++;
                     }
                     let toRemove = Math.min(entered, existing);
                     if (toRemove <= 0) return;
                     for (let i = 0; i < totalRows && toRemove > 0; i++) {
+                        if (!brandMask[i]) continue;
                         const row = newRows[i];
                         const set = ensureAutoVerbatimSet(row);
                         if (!isEmpty(row[targetCol]) && set.has(targetCol)) {
@@ -3101,18 +3291,14 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
 
                 for (const [l2Name, enteredRaw] of Object.entries(payload.servicePositiveWeights || {})) {
                     const entered = Math.floor(Number(enteredRaw) || 0);
-                    const colName = WORKSHOP_POSITIVE_L2_TO_COL[l2Name];
-                    if (!colName) continue;
-                    const targetCol = columns.find(c => c === colName) || colName;
-                    decreaseDriverColumn(targetCol, entered);
+                    const targetCol = findSheetCol(WORKSHOP_POSITIVE_L2_TO_COL[l2Name]);
+                    if (targetCol) decreaseDriverColumn(targetCol, entered);
                 }
 
                 for (const [l2Name, enteredRaw] of Object.entries(payload.serviceNegativeWeights || {})) {
                     const entered = Math.floor(Number(enteredRaw) || 0);
-                    const colName = WORKSHOP_NEGATIVE_L2_TO_COL[l2Name];
-                    if (!colName) continue;
-                    const targetCol = columns.find(c => c === colName) || colName;
-                    decreaseDriverColumn(targetCol, entered);
+                    const targetCol = findSheetCol(resolveServiceNegCol(l2Name));
+                    if (targetCol) decreaseDriverColumn(targetCol, entered);
                 }
             }
 
@@ -3125,7 +3311,6 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                 const hasPos = addedPositiveByRow.has(r);
                 const hasNeg = addedNegativeByRow.has(r);
 
-                // Positive only -> fill ONLY 3a. No 3b, no 4a.
                 if (hasPos && !hasNeg) {
                     for (const col of [...WORK_SOFT_NEG_COLS, ...WORK_HARD_NEG_COLS]) {
                         if (autoSet.has(col)) {
@@ -3135,7 +3320,6 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                     }
                 }
 
-                // Negative only -> 3a is always empty.
                 if (hasNeg && !hasPos) {
                     for (const col of WORK_POS_COLS) {
                         if (autoSet.has(col)) {
@@ -3145,7 +3329,6 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                     }
                 }
 
-                // Tier enforcement: Yes/Maybe rows: 4a is always empty. No rows: 3a and 3b are always empty.
                 if (tier === 'positive') {
                     for (const col of WORK_HARD_NEG_COLS) {
                         if (autoSet.has(col)) {
@@ -3162,7 +3345,6 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                     }
                 }
 
-                // If row got neither, clear all auto-filled
                 if (!hasPos && !hasNeg) {
                     for (const col of [...WORK_POS_COLS, ...WORK_SOFT_NEG_COLS, ...WORK_HARD_NEG_COLS]) {
                         if (autoSet.has(col)) {
@@ -3188,30 +3370,99 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
             };
 
             const addedProdPosByRow = new Set<number>();
+            const posUsedRows = new Set<number>();
+            const negUsedRows = new Set<number>();
+
+            const prodPosColNames = Object.values(POSITIVE_DRIVER_COLUMNS);
+            const rowHasManualL2 = (row: Record<string, any>) => l2SlotCols.some(c => !isEmptyCell(row[c]));
+            const rowHasManualProdPos = (row: Record<string, any>) => prodPosColNames.some(c => !isEmptyCell(row[c]));
 
             if (mode === 'add') {
-                // ── PRODUCT L2 FILL (shuffled L2s, shuffled rows, shuffled slots) ──
+                const n = newRows.length;
+                const shuffle = <T,>(arr: T[]) => {
+                    for (let i = arr.length - 1; i > 0; i--) {
+                        const j = Math.floor(Math.random() * (i + 1));
+                        [arr[i], arr[j]] = [arr[j], arr[i]];
+                    }
+                };
+
+                // 1. Fill PRODUCT POSITIVE DRIVERS FIRST (AU..BM)
+                {
+                    const MAX_DRIVERS_PER_ROW = 4;
+                    const queue: string[] = [];
+                    for (const [driverName, enteredRaw] of Object.entries(payload.positiveWeights || {})) {
+                        const req = Math.floor(Number(enteredRaw) || 0);
+                        const col = POSITIVE_DRIVER_COLUMNS[driverName];
+                        if (req <= 0 || !col || !columns.includes(col)) continue;
+                        if (!(POSITIVE_DRIVER_L2_TO_L3[driverName] || []).length) continue;
+                        for (let i = 0; i < req; i++) queue.push(driverName);
+                    }
+                    shuffle(queue);
+
+                    const eligible: boolean[] = new Array(n);
+                    const driverCount: number[] = new Array(n);
+                    const filled3a: number[] = new Array(n);
+                    for (let r = 0; r < n; r++) {
+                        eligible[r] = brandMask[r] && !rowHasManualL2(newRows[r]) && readProductRating(newRows[r]) !== 'detractor';
+                        driverCount[r] = countFilledDrivers(newRows[r], POSITIVE_DRIVER_COLUMNS);
+                        filled3a[r] = countFilledVerbatims(newRows[r], PROD_POS_COLS);
+                    }
+
+                    let cursor = 0;
+                    for (const driverName of queue) {
+                        const col = POSITIVE_DRIVER_COLUMNS[driverName];
+                        const pool = POSITIVE_DRIVER_L2_TO_L3[driverName];
+
+                        let placed = false;
+                        let lastReason: keyof typeof shortfall = 'noEligibleRow';
+
+                        for (let step = 0; step < n; step++) {
+                            const r = (cursor + step) % n;
+                            if (!eligible[r]) { lastReason = 'wrongTier'; continue; }
+                            if (driverCount[r] >= MAX_DRIVERS_PER_ROW) { lastReason = 'rowFull'; continue; }
+
+                            const row = newRows[r];
+                            if (!isEmptyCell(row[col])) { lastReason = 'cellHasValue'; continue; }
+
+                            const empty3a = PROD_POS_COLS.filter(c => isEmptyCell(row[c]));
+                            if (empty3a.length === 0) { lastReason = 'noEmptySlot'; continue; }
+
+                            const usedInRow = new Set(
+                                PROD_POS_COLS.map(c => String(row[c] || '').trim().toLowerCase()).filter(Boolean)
+                            );
+                            const verbatim = pickVerbatimForDriver(driverName, usedInRow);
+                            if (!verbatim) { lastReason = 'noPhrase'; continue; }
+
+                            row[col] = pool[Math.floor(Math.random() * pool.length)];
+                            ensureAutoVerbatimSet(row).add(col);
+
+                            row[empty3a[0]] = verbatim;
+                            ensureAutoVerbatimSet(row).add(empty3a[0]);
+
+                            driverCount[r]++;
+                            filled3a[r]++;
+                            posUsedRows.add(r);
+                            addedProdPosByRow.add(r);
+                            halfStats.posFilled++;  // ← add this
+                            cursor = (r + 1) % n;
+                            placed = true;
+                            break;
+                        }
+                        if (!placed) shortfall[lastReason]++;
+                    }
+                }
+
+                // 2. Fill PRODUCT L2 COMPLAINT GROUPS SECOND (DF..EM)
                 {
                     const MAX_L2_PER_ROW = 4;
-                    const n = newRows.length;
-
-                    const shuffle = <T,>(arr: T[]) => {
-                        for (let i = arr.length - 1; i > 0; i--) {
-                            const j = Math.floor(Math.random() * (i + 1));
-                            [arr[i], arr[j]] = [arr[j], arr[i]];
-                        }
-                    };
-
-                    // 1. queue of every requested L2
                     const l2Queue: string[] = [];
                     for (const [l2Name, enteredRaw] of Object.entries(payload.l2Weights || {})) {
-                        const requested = Math.floor(Number(enteredRaw) || 0);
-                        if (requested <= 0 || !L2_GROUPS.includes(l2Name)) continue;
-                        for (let i = 0; i < requested; i++) l2Queue.push(l2Name);
+                        const req = Math.floor(Number(enteredRaw) || 0);
+                        if (req <= 0 || !L2_GROUPS.includes(l2Name)) continue;
+                        for (let i = 0; i < req; i++) l2Queue.push(l2Name);
                     }
                     shuffle(l2Queue);
 
-                    // 2. random row order, each pass visits every row once, then reshuffles
                     let rowOrder: number[] = [];
                     let ptr = 0;
                     const refill = () => {
@@ -3225,11 +3476,16 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                     for (const l2Name of l2Queue) {
                         const lowerL2 = l2Name.toLowerCase();
                         let placed = false;
+                        let lastReason: keyof typeof shortfall = 'noEligibleRow';
 
                         for (let step = 0; step < n; step++) {
                             if (ptr >= n) refill();
                             const r = rowOrder[ptr++];
+                            if (!brandMask[r]) { lastReason = 'noEligibleRow'; continue; }
+                            if (posUsedRows.has(r)) { lastReason = 'oppositeHalf'; continue; }
+
                             const row = newRows[r];
+                            if (rowHasManualProdPos(row)) { lastReason = 'oppositeHalf'; continue; }
 
                             let count = 0;
                             let has = false;
@@ -3239,22 +3495,28 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                                     if (String(row[c]).trim().toLowerCase() === lowerL2) has = true;
                                 }
                             }
-                            if (has || count >= MAX_L2_PER_ROW) continue;
+                            if (has) { lastReason = 'cellHasValue'; continue; }
+                            if (count >= MAX_L2_PER_ROW) { lastReason = 'rowFull'; continue; }
 
-                            // any empty slot DF..EM, in random order, skipping slots where a neighbour row has the same L2
                             const slots = l2SlotCols.filter(c => isEmptyCell(row[c]));
+                            if (slots.length === 0) { lastReason = 'noEmptySlot'; continue; }
                             shuffle(slots);
                             const targetCol = slots.find(c => !hasSameNeighbor(newRows, r, c, l2Name));
-                            if (!targetCol) continue;
+                            if (!targetCol) { lastReason = 'noEmptySlot'; continue; }
 
                             row[targetCol] = l2Name;
                             ensureAutoVerbatimSet(row).add(targetCol);
                             fillOneRandomFollowUpForL2(row, l2Name, idxToName);
                             markL2Added(r, l2Name);
+                            negUsedRows.add(r);
+                            halfStats.negFilled++;  // ← add this
                             placed = true;
                             break;
                         }
-                        if (!placed) l2NotPlaced++;
+                        if (!placed) {
+                            l2NotPlaced++;
+                            shortfall[lastReason]++;
+                        }
                     }
                     if (l2NotPlaced > 0) {
                         console.warn(`[L2 fill] ${l2NotPlaced} requested fills could not be placed.`);
@@ -3263,6 +3525,7 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
 
                 if (payload.autoFillRemaining) {
                     for (let r = 0; r < totalRows; r++) {
+                        if (!brandMask[r] || posUsedRows.has(r) || rowHasManualProdPos(newRows[r])) continue;
                         const state = getRowL2State(newRows[r]);
                         if (state.filledSlotCount > 0) continue;
 
@@ -3270,7 +3533,6 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                         if (emptySlots.length === 0) continue;
                         const targetCol = emptySlots[0];
 
-                        // pick an L2 that doesn't match the neighbours in that column
                         const options = L2_GROUPS.filter(g => !hasSameNeighbor(newRows, r, targetCol, g));
                         const randomL2 = pick(options.length ? options : L2_GROUPS);
 
@@ -3278,83 +3540,19 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                         ensureAutoVerbatimSet(newRows[r]).add(targetCol);
                         fillOneRandomFollowUpForL2(newRows[r], randomL2, idxToName);
                         markL2Added(r, randomL2);
+                        negUsedRows.add(r);
                     }
                 }
+
                 const dd = dedupeL2Columns(newRows, l2SlotCols, idxToName, markL2Added);
                 if (dd.unresolved > 0) {
                     console.warn(`[L2 dedupe] ${dd.unresolved} cells still repeat above/below.`);
                 }
-                // ── PRODUCT POSITIVE DRIVERS (row-by-row, max 4 per row) ──────────
-                {
-                    const MAX_DRIVERS_PER_ROW = 4;
 
-                    const queue: string[] = [];
-                    for (const [driverName, enteredRaw] of Object.entries(payload.positiveWeights || {})) {
-                        const requested = Math.floor(Number(enteredRaw) || 0);
-                        const col = POSITIVE_DRIVER_COLUMNS[driverName];
-                        if (requested <= 0 || !col || !columns.includes(col)) continue;
-                        if (!(POSITIVE_DRIVER_L2_TO_L3[driverName] || []).length) continue;
-                        for (let i = 0; i < requested; i++) queue.push(driverName);
-                    }
-
-                    // Fisher–Yates shuffle
-                    for (let i = queue.length - 1; i > 0; i--) {
-                        const j = Math.floor(Math.random() * (i + 1));
-                        [queue[i], queue[j]] = [queue[j], queue[i]];
-                    }
-
-                    const n = newRows.length;
-                    const eligible: boolean[] = new Array(n);
-                    const driverCount: number[] = new Array(n);
-                    const filled3a: number[] = new Array(n);
-                    for (let r = 0; r < n; r++) {
-                        eligible[r] = readProductRating(newRows[r]) !== 'detractor';
-                        driverCount[r] = countFilledDrivers(newRows[r], POSITIVE_DRIVER_COLUMNS);
-                        filled3a[r] = countFilledVerbatims(newRows[r], PROD_POS_COLS);
-                    }
-
-                    let cursor = 0;
-                    for (const driverName of queue) {
-                        const col = POSITIVE_DRIVER_COLUMNS[driverName];
-                        const pool = POSITIVE_DRIVER_L2_TO_L3[driverName];
-
-                        for (let step = 0; step < n; step++) {
-                            const r = (cursor + step) % n;
-                            if (!eligible[r]) continue;
-                            if (driverCount[r] >= MAX_DRIVERS_PER_ROW) continue;
-                            if (filled3a[r] !== driverCount[r]) continue;      // keep driver count == 3a count
-
-                            const row = newRows[r];
-                            if (!isEmptyCell(row[col])) continue;
-
-                            const empty3a = PROD_POS_COLS.filter(c => isEmptyCell(row[c]));
-                            if (empty3a.length === 0) continue;
-
-                            const usedInRow = new Set(
-                                PROD_POS_COLS.map(c => String(row[c] || '').trim().toLowerCase()).filter(Boolean)
-                            );
-                            const verbatim = pickVerbatimForDriver(driverName, usedInRow);
-                            if (!verbatim) continue;
-
-                            // AU..BM cell: standard L3 phrase
-                            row[col] = pool[Math.floor(Math.random() * pool.length)];
-                            ensureAutoVerbatimSet(row).add(col);
-
-                            // 3a cell: matching phrase from the new pool
-                            row[empty3a[0]] = verbatim;
-                            ensureAutoVerbatimSet(row).add(empty3a[0]);
-
-                            driverCount[r]++;
-                            filled3a[r]++;
-                            cursor = (r + 1) % n;
-                            break;
-                        }
-                    }
-                }
                 // ── Column-First Product Verbatim Fill ─────────────────────────
                 applyProductVerbatimsColumnFirst(newRows, addedProdPosByRow, addedL2sByRow, l2SlotCols);
             } else {
-                // DECREASE: remove min(entered, existing) cells, rightmost-first
+                // Decrease mode for Product: scoped to brandMask!
                 for (const [l2Name, enteredRaw] of Object.entries(payload.l2Weights || {})) {
                     const entered = Math.floor(Number(enteredRaw) || 0);
                     if (!L2_GROUPS.includes(l2Name)) continue;
@@ -3362,6 +3560,7 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
 
                     let existing = 0;
                     for (let r = 0; r < totalRows; r++) {
+                        if (!brandMask[r]) continue;
                         for (const c of l2SlotCols) {
                             const v = newRows[r][c];
                             if (!isEmpty(v) && String(v).trim().toLowerCase() === normalized) {
@@ -3374,14 +3573,12 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                     if (toRemove <= 0) continue;
 
                     for (let r = 0; r < totalRows && toRemove > 0; r++) {
-                        // Scan rightmost → leftmost across full DF..EM range
+                        if (!brandMask[r]) continue;
                         for (let si = l2SlotCols.length - 1; si >= 0 && toRemove > 0; si--) {
                             const c = l2SlotCols[si];
                             const v = newRows[r][c];
                             if (!isEmpty(v) && String(v).trim().toLowerCase() === normalized) {
                                 newRows[r][c] = '';
-
-                                // Clear only auto-filled follow-ups for this L2
                                 const followUpCols = getL2FollowUpColumns(l2Name, idxToName);
                                 for (const col of followUpCols) {
                                     const set = ensureAutoVerbatimSet(newRows[r]);
@@ -3391,7 +3588,6 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                                     }
                                 }
 
-                                // Optional safety: if row has no L2 left, clear all auto-filled follow-ups
                                 const stillHasL2 = l2SlotCols.some(slotCol => !isEmptyCell(newRows[r][slotCol]));
                                 if (!stillHasL2) {
                                     for (const l2Name2 of Object.keys(ISSUE_COLUMN_RANGE_MAPPING)) {
@@ -3407,42 +3603,57 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                                 }
 
                                 toRemove--;
-                                break; // only 1 removal per row-pass
+                                break;
                             }
                         }
                     }
                 }
 
-                // Decrease mode: remove up to entered auto-filled AU..BM cells
                 for (const [driverName, enteredRaw] of Object.entries(payload.positiveWeights || {})) {
                     const entered = Math.floor(Number(enteredRaw) || 0);
                     if (entered <= 0) continue;
-                    const targetCol = POSITIVE_DRIVER_COLUMNS[driverName];
-                    if (!targetCol || !columns.includes(targetCol)) continue;
+                    const col = POSITIVE_DRIVER_COLUMNS[driverName];
+                    if (!col || !columns.includes(col)) continue;
 
                     let existing = 0;
-                    for (let i = 0; i < newRows.length; i++) {
-                        if (!isEmptyCell(newRows[i][targetCol])) existing++;
+                    for (let r = 0; r < totalRows; r++) {
+                        if (brandMask[r] && !isEmpty(newRows[r][col])) existing++;
                     }
+
                     let toRemove = Math.min(entered, existing);
                     if (toRemove <= 0) continue;
 
-                    for (let i = 0; i < newRows.length && toRemove > 0; i++) {
-                        const row = newRows[i];
+                    for (let r = 0; r < totalRows && toRemove > 0; r++) {
+                        if (!brandMask[r]) continue;
+                        const row = newRows[r];
+                        if (isEmpty(row[col])) continue;
+
                         const set = ensureAutoVerbatimSet(row);
-                        if (!isEmptyCell(row[targetCol]) && set.has(targetCol)) {
-                            row[targetCol] = '';
-                            set.delete(targetCol);
-                            toRemove--;
+                        if (!set.has(col)) continue;
+
+                        row[col] = '';
+                        set.delete(col);
+
+                        const filled3a = PROD_POS_COLS.filter(c => !isEmptyCell(row[c]));
+                        for (let i = filled3a.length - 1; i >= 0; i--) {
+                            const targetCol = filled3a[i];
+                            if (set.has(targetCol)) {
+                                row[targetCol] = '';
+                                set.delete(targetCol);
+                                break;
+                            }
                         }
+
+                        toRemove--;
                     }
                 }
             }
-        } // end product branch
+        }
 
         // ── RATING-BASED VERBATIM CLEANUP (Decrease mode only) ──────────
         if (mode === 'decrease') {
             for (let r = 0; r < newRows.length; r++) {
+                if (!brandMask[r]) continue;
                 const row = newRows[r];
 
                 let hasL2 = false;
@@ -3464,12 +3675,10 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
 
                 let hasSvcNeg = false;
                 for (const sn of SERVICE_NEGATIVE_GROUPS) {
-                    const c = WORKSHOP_NEGATIVE_L2_TO_COL[sn];
-                    const targetCol = columns.find(col => col === c) || c;
+                    const targetCol = findSheetCol(resolveServiceNegCol(sn));
                     if (targetCol && !isEmpty(row[targetCol])) { hasSvcNeg = true; break; }
                 }
 
-                // Clear only auto-filled cells, and only when their trigger is gone
                 if (!hasL2) {
                     PROD_NEG_COLS.forEach(col => clearIfAutoFilled(row, col));
                     PROD_WHY_NOT_COLS.forEach(col => clearIfAutoFilled(row, col));
@@ -3505,11 +3714,45 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
         if (requested <= 0) {
             reasons.push('No counts were requested, so nothing was done.');
         }
+
         if (done < requested) {
+            const missing = requested - done;
             if (mode === 'add') {
-                reasons.push(`Only ${done} of ${requested} cells were filled. Rows may have hit the per-row maximum, been ineligible by rating tier, or already contained the value.`);
+                reasons.push(`Only ${done} of ${requested} cells were filled (${missing} short).`);
+
+                // ── Explicit reason breakdown ────────────────────────────────────
+                if (shortfall.rowFull > 0) {
+                    reasons.push(`• ${shortfall.rowFull} fill(s) could not be placed because the row had already hit the per-row maximum (${category === 'product' ? '4 drivers / 4 L2s' : '3 drivers'} per row).`);
+                }
+                if (shortfall.wrongTier > 0) {
+                    reasons.push(`• ${shortfall.wrongTier} fill(s) were blocked by the rating tier — ${category === 'product' ? 'Detractor rows (score ≤ 6) cannot take a positive driver' : 'rows with an unknown workshop rating were skipped'}.`);
+                }
+                if (shortfall.cellHasValue > 0) {
+                    reasons.push(`• ${shortfall.cellHasValue} fill(s) were skipped because the target cell already had a value in the source Excel.`);
+                }
+                if (shortfall.oppositeHalf > 0) {
+                    reasons.push(`• ${shortfall.oppositeHalf} fill(s) were blocked by mutual exclusion — those rows already carried a value of the opposite kind (positive vs. negative).`);
+                }
+                if (shortfall.noEmptySlot > 0) {
+                    reasons.push(`• ${shortfall.noEmptySlot} fill(s) had no empty companion cell (e.g. all 3a)1–4 verbatim slots were already used) or no valid L2 slot was free.`);
+                }
+                if (shortfall.noPhrase > 0) {
+                    reasons.push(`• ${shortfall.noPhrase} fill(s) had no distinct phrase left for that driver/L2 in this row.`);
+                }
+                if (shortfall.noEligibleRow > 0) {
+                    reasons.push(`• ${shortfall.noEligibleRow} fill(s) had no eligible row left (every candidate row was in a different brand, already used, or filtered out).`);
+                }
+
+                // If nothing else explained it, fall back to a generic hint
+                const explained =
+                    shortfall.rowFull + shortfall.wrongTier + shortfall.cellHasValue +
+                    shortfall.oppositeHalf + shortfall.noEmptySlot + shortfall.noPhrase +
+                    shortfall.noEligibleRow;
+                if (explained === 0) {
+                    reasons.push(`The remaining ${missing} fill(s) could not be placed for an unknown reason — check the console for the [L2 fill] / [Service fill] warnings.`);
+                }
             } else {
-                reasons.push(`Only ${done} of ${requested} cells were removed. In Decrease mode only auto-filled cells are removed, so original data is never touched.`);
+                reasons.push(`Only ${done} of ${requested} cells were removed (${missing} short). In Decrease mode only auto-filled cells are removed, so original Excel data is never touched.`);
             }
         }
 
@@ -3523,8 +3766,21 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
         setRows(newRows);
         setScanResults(newScans);
         if (done > 0) setHasUnsavedChanges(true);
-        setFillReport({ status, mode, category, requested, done, reasons });
+        setFillReport({
+            status,
+            mode,
+            category,
+            requested,
+            done,
+            brand,
+            reasons,
+            positiveRequested: halfStats.posRequested,
+            positiveFilled: halfStats.posFilled,
+            negativeRequested: halfStats.negRequested,
+            negativeFilled: halfStats.negFilled
+        });
     };
+
 
     const tableCardRef = useRef<HTMLDivElement>(null);
     const [cardHeight, setCardHeight] = useState<number | null>(null);
@@ -4705,12 +4961,16 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                                     category: payload.category,
                                     requested: 0,
                                     done: 0,
+                                    brand: payload.brand,
                                     reasons: [err?.message || String(err) || 'Unexpected error while applying weightage.']
                                 });
                             }
                         }}
                         totalRows={rows.length}
                         existingCounts={existingCounts}
+                        availableBrands={availableBrands}
+                        initialBrand={selectedBrand}
+                        onBrandChange={handleBrandChange}
                     />
                 )}
             </div>
@@ -4732,8 +4992,34 @@ const QcDataCheck: React.FC<QcDataCheckProps> = ({ onNavigateToDataSources }) =>
                                 {fillReport.status === 'failed' && 'Auto-fill did not work'}
                             </div>
                             <div className="qc-toast-sub">
-                                {fillReport.category === 'service' ? 'Service' : 'Product'} · {fillReport.mode === 'add' ? 'Add' : 'Decrease'} · {fillReport.done} of {fillReport.requested} cells
+                                {fillReport.category === 'service' ? 'Service' : 'Product'} · {fillReport.mode === 'add' ? 'Add' : 'Decrease'} · {fillReport.done} of {fillReport.requested} cells{fillReport.brand ? ` · Brand: ${fillReport.brand === 'all' ? 'All brands' : fillReport.brand}` : ''}
                             </div>
+                            {(fillReport.positiveRequested !== undefined || fillReport.negativeRequested !== undefined) && (
+                                <div style={{ display: 'flex', gap: '10px', marginTop: '6px', fontSize: '12px' }}>
+                                    {fillReport.positiveRequested !== undefined && (
+                                        <span style={{
+                                            padding: '2px 8px',
+                                            borderRadius: '5px',
+                                            background: fillReport.positiveFilled === fillReport.positiveRequested ? '#dcfce7' : '#fef3c7',
+                                            color: fillReport.positiveFilled === fillReport.positiveRequested ? '#15803d' : '#b45309',
+                                            fontWeight: 600
+                                        }}>
+                                            Positive: {fillReport.positiveFilled || 0} / {fillReport.positiveRequested} filled
+                                        </span>
+                                    )}
+                                    {fillReport.negativeRequested !== undefined && (
+                                        <span style={{
+                                            padding: '2px 8px',
+                                            borderRadius: '5px',
+                                            background: fillReport.negativeFilled === fillReport.negativeRequested ? '#dcfce7' : '#fef3c7',
+                                            color: fillReport.negativeFilled === fillReport.negativeRequested ? '#15803d' : '#b45309',
+                                            fontWeight: 600
+                                        }}>
+                                            Negative: {fillReport.negativeFilled || 0} / {fillReport.negativeRequested} filled
+                                        </span>
+                                    )}
+                                </div>
+                            )}
                             {fillReport.reasons.length > 0 && (
                                 <ul className="qc-toast-reasons">
                                     {fillReport.reasons.map((reason, i) => (
